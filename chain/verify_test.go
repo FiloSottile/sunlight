@@ -606,6 +606,87 @@ func TestChain(t *testing.T) {
 	})
 }
 
+// TestSelfSigned checks that a self-signed certificate below the trust anchor
+// is accepted like any other certificate signed by the key of the one after
+// it. Other than the encoding of the signature, only the holder of that key
+// can make one.
+func TestSelfSigned(t *testing.T) {
+	p := newTestPKI(t)
+	leaf := p.leaf(t, nil)
+	accepted := func(t *testing.T, v *Verifier, chain, want [][]byte) {
+		t.Helper()
+		verified, err := v.Verify(chain, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(verified.Chain, want, bytes.Equal) {
+			t.Errorf("verified chain of %d certificates is not the expected one of %d",
+				len(verified.Chain), len(want))
+		}
+	}
+
+	t.Run("trust anchor before its cross-certificate", func(t *testing.T) {
+		// The root is also issued by an older root, and both are trust
+		// anchors. A path builder that takes certificates with the same name
+		// and key for the same one does not find this chain.
+		older := newCA(t, "Older Root", newKey(t), nil, nil)
+		cross := newCA(t, "Root", p.root.key, older, nil)
+		roots := &Roots{}
+		for _, der := range [][]byte{p.root.der, older.der} {
+			if err := roots.Add(der); err != nil {
+				t.Fatal(err)
+			}
+		}
+		v := &Verifier{Roots: roots, ExtKeyUsage: ServerAuth}
+		chain := [][]byte{leaf, p.intermediate.der, p.root.der, cross.der, older.der}
+		accepted(t, v, chain, chain)
+		accepted(t, v, chain[:4], chain)
+	})
+
+	t.Run("reissued", func(t *testing.T) {
+		first := newCA(t, "Root", p.root.key, nil, nil)
+		second := newCA(t, "Root", p.root.key, nil, nil)
+		chain := [][]byte{leaf, p.intermediate.der, first.der, second.der}
+		accepted(t, p.verifier, chain, append(slices.Clone(chain), p.root.der))
+
+		forged := newCA(t, "Root", newKey(t), nil, nil)
+		_, err := p.verifier.Verify([][]byte{leaf, p.intermediate.der, forged.der}, false)
+		expect(t, err, "bad-signature", 2)
+		_, err = p.verifier.Verify([][]byte{leaf, p.intermediate.der, forged.der, p.root.der}, false)
+		expect(t, err, "bad-signature", 2)
+	})
+
+	t.Run("signature twin", func(t *testing.T) {
+		// An ECDSA signature (r, s) is also valid as (r, n-s), so anyone can
+		// make one other encoding of the root, and no more than one.
+		var cert struct {
+			TBSCertificate, SignatureAlgorithm asn1.RawValue
+			SignatureValue                     asn1.BitString
+		}
+		if _, err := asn1.Unmarshal(p.root.der, &cert); err != nil {
+			t.Fatal(err)
+		}
+		var signature struct{ R, S *big.Int }
+		if _, err := asn1.Unmarshal(cert.SignatureValue.Bytes, &signature); err != nil {
+			t.Fatal(err)
+		}
+		signature.S.Sub(elliptic.P256().Params().N, signature.S)
+		sig, err := asn1.Marshal(signature)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert.SignatureValue = asn1.BitString{Bytes: sig, BitLength: len(sig) * 8}
+		twin, err := asn1.Marshal(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		chain := [][]byte{leaf, p.intermediate.der, twin, p.root.der}
+		accepted(t, p.verifier, chain, chain)
+		accepted(t, p.verifier, chain[:3], chain)
+	})
+}
+
 // TestVerificationOrder checks that signatures are verified from the trust
 // anchor down, so that the key of a certificate is not used before the
 // certificate is known to be signed by its issuer.

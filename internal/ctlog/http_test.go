@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -83,6 +84,36 @@ func TestBodyReadErrors(t *testing.T) {
 			t.Errorf("got status %d, expected 499", rr.Code)
 		}
 	})
+}
+
+func TestBase64LineBreaks(t *testing.T) {
+	tl := NewEmptyTestLog(t)
+	tl.StartSequencer()
+
+	// Some clients break the base64 encoding of the certificates into lines,
+	// like in PEM.
+	var chain []string
+	for _, der := range [][]byte{testLeaf, testIntermediate, testRoot} {
+		s := base64.StdEncoding.EncodeToString(der)
+		var lines []string
+		for len(s) > 64 {
+			lines, s = append(lines, s[:64]), s[64:]
+		}
+		chain = append(chain, strings.Join(append(lines, s), "\n"))
+	}
+	body, err := json.Marshal(map[string][]string{"chain": chain})
+	fatalIfErr(t, err)
+	if !bytes.Contains(body, []byte(`\n`)) {
+		t.Fatal("request has no line breaks")
+	}
+
+	req := httptest.NewRequest("POST", "/ct/v1/add-chain", bytes.NewReader(body))
+	rr := httptest.NewRecorder()
+	tl.Log.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("got status %d, expected 200: %s", rr.Code, rr.Body)
+	}
+	tl.CheckLog(1)
 }
 
 func TestStoppedSequencerIsServerError(t *testing.T) {
