@@ -125,6 +125,11 @@ func (l *Log) addChainOrPreChain(ctx context.Context, reqBody io.ReadCloser, use
 	var req struct {
 		Chain [][]byte
 	}
+	defer func() {
+		if code == http.StatusBadRequest {
+			recordRejected(l.c.Name, precert, client, userAgent, err, body, req.Chain)
+		}
+	}()
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, http.StatusBadRequest, fmtErrorf("failed to parse request: %w", err)
 	}

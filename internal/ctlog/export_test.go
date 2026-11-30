@@ -63,3 +63,9 @@ func PauseSequencer() {
 func ResumeSequencer() {
 	close(seqRunning)
 }
+
+func ResetRejectedSubmissions() {
+	rejected.Lock()
+	defer rejected.Unlock()
+	rejected.m = nil
+}

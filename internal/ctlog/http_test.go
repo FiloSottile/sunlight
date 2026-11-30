@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -257,6 +258,155 @@ func TestDuplicateLimit(t *testing.T) {
 			t.Fatalf("got status %d with client-supplied entries, expected 429: %s", rr.Code, rr.Body)
 		}
 	})
+}
+
+func TestRejectedSubmissions(t *testing.T) {
+	tl := NewEmptyTestLog(t)
+	ctlog.ResetRejectedSubmissions()
+	t.Cleanup(ctlog.ResetRejectedSubmissions)
+
+	post := func(endpoint, addr, userAgent string, body []byte) int {
+		req := httptest.NewRequest("POST", "/ct/v1/"+endpoint, bytes.NewReader(body))
+		req.RemoteAddr = addr
+		req.Header.Set("User-Agent", userAgent)
+		rr := httptest.NewRecorder()
+		tl.Log.Handler().ServeHTTP(rr, req)
+		return rr.Code
+	}
+	reject := func(endpoint, addr, userAgent string, body []byte) {
+		t.Helper()
+		if code := post(endpoint, addr, userAgent, body); code != http.StatusBadRequest {
+			t.Fatalf("got status %d, expected 400", code)
+		}
+	}
+	request := func(chain [][]byte) []byte {
+		body, err := json.Marshal(map[string][][]byte{"chain": chain})
+		fatalIfErr(t, err)
+		return body
+	}
+	type submission struct {
+		Error, Message, Source string
+		Count                  int
+		First, Latest          time.Time
+		Log, Endpoint          string
+		UserAgent              string `json:"user_agent"`
+		Chain                  [][]byte
+		Body                   []byte
+	}
+	rejected := func() []submission {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		ctlog.RejectedSubmissionsHandler(rr, httptest.NewRequest("GET", "/debug/rejected", nil))
+		var submissions []submission
+		for line := range strings.Lines(rr.Body.String()) {
+			var s submission
+			fatalIfErr(t, json.Unmarshal([]byte(line), &s))
+			submissions = append(submissions, s)
+		}
+		return submissions
+	}
+	// sources returns the source and count of each submission, in order.
+	sources := func(submissions []submission) []string {
+		var sources []string
+		for _, s := range submissions {
+			sources = append(sources, fmt.Sprintf("%s %d", s.Source, s.Count))
+		}
+		return sources
+	}
+
+	unknownChain, _ := makeHighPriorityChain(t)
+	unknown := request(unknownChain)
+	duplicate := request([][]byte{testLeaf, testIntermediate, testIntermediate})
+	final := request([][]byte{testLeaf, testIntermediate})
+
+	// Submissions that are not rejected as invalid are not recorded.
+	if rr := submitChain(t, tl, "192.0.2.1:1234", "accepted", [][]byte{testLeaf, testIntermediate}); rr.Code != http.StatusOK {
+		t.Fatalf("got status %d, expected 200: %s", rr.Code, rr.Body)
+	}
+	if code := post("add-chain", "192.0.2.1:1234", "large", make([]byte, 128*1024+1)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("got status %d, expected 413", code)
+	}
+	if got := rejected(); len(got) != 0 {
+		t.Fatalf("got %d submissions, expected none", len(got))
+	}
+
+	// A source has one entry for an error, with its latest submission.
+	reject("add-chain", "192.0.2.1:1234", "first", unknown)
+	reject("add-chain", "192.0.2.1:5678", "second", unknown)
+	got := rejected()
+	if len(got) != 1 {
+		t.Fatalf("got %d submissions, expected 1", len(got))
+	}
+	s := got[0]
+	if s.Error != "invalid chain: unknown-root" || !strings.HasPrefix(s.Message, "invalid chain: ") ||
+		s.Source != "192.0.2.1/32" || s.Count != 2 || !s.First.Before(s.Latest) ||
+		s.Log != "example.com/TestLog" || s.Endpoint != "add-chain" || s.UserAgent != "second" ||
+		!slices.EqualFunc(s.Chain, unknownChain, bytes.Equal) || s.Body != nil {
+		t.Errorf("unexpected submission: %+v", s)
+	}
+
+	// Errors are kept apart, and listed in alphabetical order.
+	reject("add-chain", "192.0.2.1:1234", "test", duplicate)
+	reject("add-pre-chain", "192.0.2.1:1234", "test", final)
+	reject("add-chain", "192.0.2.1:1234", "test", []byte("\xff"))
+	reject("add-chain", "192.0.2.1:1234", "test", []byte(`{"chain":[]}`))
+	got = rejected()
+	var errs []string
+	for _, s := range got {
+		errs = append(errs, s.Error+" "+s.Endpoint)
+	}
+	if exp := []string{
+		"empty chain add-chain",
+		"failed to parse request add-chain",
+		"invalid chain: duplicate-cert add-chain",
+		"invalid chain: endpoint-mismatch add-pre-chain",
+		"invalid chain: unknown-root add-chain",
+	}; !slices.Equal(errs, exp) {
+		t.Fatalf("got errors %q, expected %q", errs, exp)
+	}
+	// A request without a chain is returned as it is.
+	if s := got[0]; s.Chain != nil || string(s.Body) != `{"chain":[]}` {
+		t.Errorf("unexpected submission: %+v", s)
+	}
+	if s := got[1]; s.Chain != nil || string(s.Body) != "\xff" {
+		t.Errorf("unexpected submission: %+v", s)
+	}
+	if s := got[4]; s.Count != 2 || s.UserAgent != "second" {
+		t.Errorf("unexpected submission: %+v", s)
+	}
+
+	// The last sixteen sources are listed, most recent first. A source that
+	// keeps submitting does not push out the others.
+	ctlog.ResetRejectedSubmissions()
+	for i := 1; i <= 16; i++ {
+		reject("add-chain", fmt.Sprintf("192.0.2.%d:1234", i), "test", unknown)
+	}
+	for range 20 {
+		reject("add-chain", "192.0.2.3:1234", "test", unknown)
+	}
+	exp := []string{"192.0.2.3/32 21"}
+	for i := 16; i >= 1; i-- {
+		if i != 3 {
+			exp = append(exp, fmt.Sprintf("192.0.2.%d/32 1", i))
+		}
+	}
+	if got := sources(rejected()); !slices.Equal(got, exp) {
+		t.Errorf("got sources %q, expected %q", got, exp)
+	}
+	// A new source takes the place of the one that submitted the longest ago,
+	// which starts over if it comes back.
+	reject("add-chain", "[2001:db8:0:1::2]:1234", "test", unknown)
+	reject("add-chain", "192.0.2.1:1234", "test", unknown)
+	exp = slices.Concat([]string{"192.0.2.1/32 1", "2001:db8:0:1::/64 1"}, exp[:14])
+	if got := sources(rejected()); !slices.Equal(got, exp) {
+		t.Errorf("got sources %q, expected %q", got, exp)
+	}
+
+	// A long User-Agent is cut short.
+	reject("add-chain", "192.0.2.1:1234", strings.Repeat("a", 1000), unknown)
+	if s := rejected()[0]; s.UserAgent != strings.Repeat("a", 256) {
+		t.Errorf("got a User-Agent of %d bytes, expected 256", len(s.UserAgent))
+	}
 }
 
 func TestBlockedSPKIs(t *testing.T) {

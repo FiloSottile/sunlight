@@ -11,8 +11,8 @@
 //
 // A private HTTP debug server is also started on a random port on localhost. It
 // serves the net/http/pprof endpoints, the [heavyhitter] endpoints, the
-// [ctlog.LimitedSourcesHandler] endpoint, the [keylog] endpoints, and the
-// [stdlog] endpoints.
+// [ctlog.LimitedSourcesHandler] and [ctlog.RejectedSubmissionsHandler]
+// endpoints, the [keylog] endpoints, and the [stdlog] endpoints.
 package main
 
 import (
@@ -519,6 +519,7 @@ func main() {
 	}
 
 	http.HandleFunc("GET /debug/sourcelimit", ctlog.LimitedSourcesHandler)
+	http.HandleFunc("GET /debug/rejected", ctlog.RejectedSubmissionsHandler)
 	go func() {
 		ln, err := net.Listen("tcp", "localhost:")
 		if err != nil {

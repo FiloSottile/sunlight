@@ -214,6 +214,12 @@ GET /debug/sourcelimit
 The 100 sources (IPv4 addresses or IPv6 /64s) with the most low-priority submissions rejected by the per-source rate limit, with the log and User-Agent of their latest rejected request. All Tor exit relays are tracked together as the single source `100:0:0:70::/64`, all Cloudflare Workers as `100:0:0:cf::/64`, and other Cloudflare egress addresses as `100:0:0:cf1::/64`.
 
 ```
+GET /debug/rejected
+```
+
+A sample of the submissions rejected as invalid, as one JSON object per line. For each value of the `error` label of the `addchain_requests_total` metric, it lists the latest submission from each of the last sixteen sources (IPv4 addresses or IPv6 /64s) that got that error, most recent first, with the chain, the response, the log, the User-Agent, and how many submissions from that source got that error.
+
+```
 POST /debug/keylog/on
 POST /debug/keylog/off
 ```
