@@ -15,9 +15,13 @@ func add(s *Sketch, prefix string, n int) {
 
 func checkEstimate(t *testing.T, got float64, want int) {
 	t.Helper()
-	// Allow three standard errors of the 1.6% HyperLogLog error, and a small
-	// absolute slack for the linear counting range.
-	tolerance := 0.05*float64(want) + 2
+	// The hash seed is random, so every run gets a different estimate. The
+	// standard error is 1.6%, and where Estimate switches from linear counting,
+	// at 2.5 × 2^p values, it is 2.6% with a bias of 1.5%. A tolerance of 10%
+	// is more than six standard errors anywhere else, and the worst of 300,000
+	// estimates at the switch was off by 8.8%. The absolute slack is for the
+	// linear counting of very few values.
+	tolerance := 0.10*float64(want) + 2
 	if math.Abs(got-float64(want)) > tolerance {
 		t.Errorf("estimate = %.0f, want %d ± %.0f", got, want, tolerance)
 	}
