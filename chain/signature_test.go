@@ -7,7 +7,7 @@ import (
 )
 
 // The encodings of the Baseline Requirements, version 2.3.0, Sections
-// 7.1.3.1 and 7.1.3.2.
+// 7.1.3.1 and 7.1.3.2, plus the legacy ISO identifier for SHA-1 with RSA.
 
 func TestSignatureAlgorithms(t *testing.T) {
 	for _, tt := range []struct {
@@ -15,6 +15,7 @@ func TestSignatureAlgorithms(t *testing.T) {
 		scheme scheme
 		hash   crypto.Hash
 	}{
+		{"300906052b0e03021d0500", rsaPKCS1v15, crypto.SHA1},
 		{"300d06092a864886f70d01010b0500", rsaPKCS1v15, crypto.SHA256},
 		{"300d06092a864886f70d01010c0500", rsaPKCS1v15, crypto.SHA384},
 		{"300d06092a864886f70d01010d0500", rsaPKCS1v15, crypto.SHA512},
