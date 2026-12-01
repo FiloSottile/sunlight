@@ -140,7 +140,9 @@ func TestRoots(t *testing.T) {
 			t.Fatal(err)
 		}
 		v := &Verifier{Roots: roots, ExtKeyUsage: ServerAuth}
-		for _, chain := range [][][]byte{{leaf}, {leaf, p.intermediate.der}} {
+		// The root that issued the trust anchor is not one, and it is
+		// ignored.
+		for _, chain := range [][][]byte{{leaf}, {leaf, p.intermediate.der}, {leaf, p.intermediate.der, p.root.der}} {
 			verified, err := v.Verify(chain, false)
 			if err != nil {
 				t.Fatal(err)
@@ -149,9 +151,6 @@ func TestRoots(t *testing.T) {
 				t.Error("chain is not the leaf and the trust anchor")
 			}
 		}
-		// The root that issued the trust anchor is not one.
-		_, err := v.Verify([][]byte{leaf, p.intermediate.der, p.root.der}, false)
-		expect(t, err, "unknown-root", 2)
 	})
 
 	t.Run("trust anchor that is not a CA", func(t *testing.T) {

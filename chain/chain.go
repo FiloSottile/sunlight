@@ -53,7 +53,7 @@ type Verifier struct {
 type Verified struct {
 	// Chain is the DER encoding of the certificates of the chain, from the
 	// leaf to the trust anchor. The trust anchor is included even if it was
-	// not submitted.
+	// not submitted, and certificates after the trust anchor are omitted.
 	Chain [][]byte
 
 	// Issuer is the DER encoding of the issuer field of the leaf, and Root
@@ -133,13 +133,16 @@ func (v *Verifier) Verify(chain [][]byte, precertificate bool) (*Verified, error
 		}
 	}
 
-	// If the last certificate is a trust anchor, clip it off.
-	// Otherwise, the trust anchor is looked up after the issuers are checked.
+	// The chain ends at the first certificate after the leaf that has the
+	// subject and the public key of a trust anchor. The known version of the
+	// trust anchor takes its place, and the certificates after it are not
+	// looked at. If there is none, the trust anchor is looked up later.
 	leafAndIntermediates := chain
 	var anchor *trustAnchor
-	if last := len(chain) - 1; last > 0 {
-		if anchor = v.Roots.get(chain[last]); anchor != nil {
-			leafAndIntermediates = chain[:last]
+	for i := 1; i < len(chain); i++ {
+		if anchor = v.Roots.match(chain[i]); anchor != nil {
+			leafAndIntermediates = chain[:i]
+			break
 		}
 	}
 
@@ -247,8 +250,15 @@ func (v *Verifier) Verify(chain [][]byte, precertificate bool) (*Verified, error
 		if v.blocked(anchor.spki) {
 			return nil, reject("blocked-key", "blocked key").at(top + 1)
 		}
+		if bytes.Equal(anchor.raw, chain[0]) {
+			return nil, reject("duplicate-cert", "trust anchor is repeated").at(top + 1)
+		}
 		if err := checkSignature(certs[top], anchor.key); err != nil {
 			return nil, err.at(top)
+		}
+		verified.Chain = chain[:top+2]
+		if !bytes.Equal(chain[top+1], anchor.raw) {
+			verified.Chain = append(slices.Clip(chain[:top+1]), anchor.raw)
 		}
 	} else {
 		// More than one trust anchor can have the subject. The first one
