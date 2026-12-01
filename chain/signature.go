@@ -48,6 +48,7 @@ type signatureAlgorithm struct {
 // alone, by the contents octets of the OID.
 var signatureAlgorithms = map[string]signatureAlgorithm{
 	"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05": {rsaPKCS1v15, crypto.SHA1},   // sha1WithRSAEncryption
+	"\x2b\x0e\x03\x02\x1d":                 {rsaPKCS1v15, crypto.SHA1},   // ISO SHA-1 with RSA (1.3.14.3.2.29)
 	"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b": {rsaPKCS1v15, crypto.SHA256}, // sha256WithRSAEncryption
 	"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c": {rsaPKCS1v15, crypto.SHA384}, // sha384WithRSAEncryption
 	"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d": {rsaPKCS1v15, crypto.SHA512}, // sha512WithRSAEncryption
