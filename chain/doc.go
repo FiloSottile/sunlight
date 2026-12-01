@@ -26,10 +26,12 @@
 //   - It has one to ten certificates (empty-chain, chain-too-long).
 //   - No certificate appears twice (duplicate-cert).
 //
-// The first certificate is the leaf. If the last one is byte for byte a trust
-// anchor, it is the trust anchor of the chain. Otherwise, the trust anchor is
-// looked up by the issuer of the last certificate, and added to the chain. The
-// certificates between the leaf and the trust anchor are the intermediates.
+// The first certificate is the leaf. The chain ends at the first certificate
+// that has the subject and the public key of a trust anchor: the canonical
+// version of the trust anchor takes its place, and the certificates after it
+// are ignored. If there is none, the trust anchor is looked up by the issuer of
+// the last certificate, and added to the chain. The certificates between the
+// leaf and the trust anchor are the intermediates.
 //
 // # Leaf and intermediates
 //
@@ -92,11 +94,12 @@
 //
 // # Trust anchor
 //
-//   - Its subject is the same bytes as the issuer of the last certificate
-//     (unknown-root if it was looked up, name-mismatch if it was submitted).
+//   - Its subject is the same bytes as the issuer of the last intermediate
+//     (unknown-root if it was looked up, name-mismatch if it took the place
+//     of a submitted certificate).
 //   - Its public key is not in [Verifier.BlockedKeys] (blocked-key).
-//   - If it was looked up, it is not one of the submitted certificates
-//     (duplicate-cert).
+//   - It is not the leaf and, if it was looked up, it is not any of the
+//     submitted certificates (duplicate-cert).
 //
 // Nothing else about a trust anchor is checked, and only its subject and its
 // public key are used. [Roots.Add] rejects certificates with a public key that

@@ -130,3 +130,35 @@ func (r *Roots) named(subject []byte) []*trustAnchor {
 	}
 	return r.bySubject[string(subject)]
 }
+
+// match returns the trust anchor that a DER certificate stands for: the
+// certificate itself if it is a trust anchor, or else the first one added
+// that has its subject and its public key.
+//
+// Nothing else about the certificate is checked, and nothing needs to be: the
+// trust anchor is used in its place.
+func (r *Roots) match(der []byte) *trustAnchor {
+	if a := r.get(der); a != nil {
+		return a
+	}
+	// See parseCertificate for the structure.
+	input := cryptobyte.String(der)
+	var cert, tbs, subject, spki cryptobyte.String
+	if !input.ReadASN1(&cert, cryptobyte_asn1.SEQUENCE) || !input.Empty() ||
+		!cert.ReadASN1(&tbs, cryptobyte_asn1.SEQUENCE) ||
+		!tbs.SkipOptionalASN1(cryptobyte_asn1.Tag(0).Constructed().ContextSpecific()) || // version
+		!tbs.SkipASN1(cryptobyte_asn1.INTEGER) || // serialNumber
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // signature
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // issuer
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // validity
+		!tbs.ReadASN1Element(&subject, cryptobyte_asn1.SEQUENCE) ||
+		!tbs.ReadASN1Element(&spki, cryptobyte_asn1.SEQUENCE) {
+		return nil
+	}
+	for _, a := range r.named(subject) {
+		if bytes.Equal(a.spki, spki) {
+			return a
+		}
+	}
+	return nil
+}
