@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"slices"
 	"testing"
@@ -86,36 +87,46 @@ func TestRoots(t *testing.T) {
 		ed25519Root := newCA(t, "Ed25519", ed25519Key, nil, nil)
 		expect(t, (&Roots{}).Add(newCA(t, "Cross-signed", newKey(t), ed25519Root, nil).der), "unsupported-sigalg", -1)
 
-		// crypto/x509 does not sign with MD2, MD5, or SHA-224. The signature
-		// of a trust anchor is not verified, so the OID of
-		// sha256WithRSAEncryption is replaced with theirs in a certificate
-		// that it did sign.
+		// crypto/x509 does not sign with MD2, MD5, or SHA-224, or with the ISO
+		// identifier of SHA-1 with RSA. The signature of a trust anchor is not
+		// verified, so the OID of sha256WithRSAEncryption is replaced with
+		// theirs in a certificate that it did sign.
 		rsaKey, err := rsa.GenerateKey(rand.Reader, 1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		root := newCA(t, "RSA", rsaKey, nil, nil).der
-		oid := func(last int) []byte {
-			der, err := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, last})
-			if err != nil {
-				t.Fatal(err)
+		var cert struct {
+			TBS struct {
+				Version, SerialNumber                                asn1.RawValue
+				Signature                                            pkix.AlgorithmIdentifier
+				Issuer, Validity, Subject, PublicKeyInfo, Extensions asn1.RawValue
 			}
-			return der
+			SignatureAlgorithm pkix.AlgorithmIdentifier
+			SignatureValue     asn1.BitString
+		}
+		if _, err := asn1.Unmarshal(newCA(t, "RSA", rsaKey, nil, nil).der, &cert); err != nil {
+			t.Fatal(err)
+		}
+		if !cert.TBS.Signature.Algorithm.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}) {
+			t.Fatal("the certificate is not signed with sha256WithRSAEncryption")
 		}
 		for _, tt := range []struct {
 			name   string
-			oid    []byte
+			oid    asn1.ObjectIdentifier
 			reason string
 		}{
-			{"md2WithRSAEncryption", oid(2), ""},
-			{"md5WithRSAEncryption", oid(4), ""},
-			{"sha224WithRSAEncryption", oid(14), ""},
-			{"sha512-224WithRSAEncryption", oid(15), "unsupported-sigalg"},
+			{"md2WithRSAEncryption", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 2}, ""},
+			{"md5WithRSAEncryption", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 4}, ""},
+			{"sha224WithRSAEncryption", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 14}, ""},
+			{"sha512-224WithRSAEncryption", asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 15}, "unsupported-sigalg"},
+			{"ISO SHA-1 with RSA", asn1.ObjectIdentifier{1, 3, 14, 3, 2, 29}, ""},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				der := bytes.ReplaceAll(root, oid(11), tt.oid)
-				if bytes.Equal(der, root) {
-					t.Fatal("the certificate is not signed with sha256WithRSAEncryption")
+				cert.TBS.Signature.Algorithm = tt.oid
+				cert.SignatureAlgorithm.Algorithm = tt.oid
+				der, err := asn1.Marshal(cert)
+				if err != nil {
+					t.Fatal(err)
 				}
 				expect(t, (&Roots{}).Add(der), tt.reason, -1)
 			})
