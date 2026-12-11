@@ -116,6 +116,9 @@ func (b *DynamoDBBackend) Replace(ctx context.Context, old LockedCheckpoint, new
 }
 
 func (b *DynamoDBBackend) Create(ctx context.Context, logID [sha256.Size]byte, new []byte) error {
+	if new == nil {
+		new = []byte{}
+	}
 	_, err := b.client.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: aws.String(b.table),
 		Item: map[string]types.AttributeValue{
