@@ -103,6 +103,20 @@ func backendKeyForConfig(config *Config) [sha256.Size]byte {
 	return [32]byte(h.Sum(nil))
 }
 
+// backendKeyForLogKey computes the LockBackend key for the log vkey with the
+// given SHA-256 hash. See [storedLog].
+func backendKeyForLogKey(config *Config, hash [sha256.Size]byte) [sha256.Size]byte {
+	h := sha256.New()
+
+	h.Write(asn1.NullBytes)
+	h.Write([]byte("log key\n"))
+
+	h.Write(config.KeyEd25519.Public().(ed25519.PublicKey))
+
+	h.Write(hash[:])
+	return [32]byte(h.Sum(nil))
+}
+
 // OriginHash returns the lowercase hex-encoded SHA-256 of the log origin, which
 // identifies the log in the witness monitoring URL space per
 // c2sp.org/tlog-witness:
@@ -193,9 +207,9 @@ func (w *Witness) Logs() (all, mirrored []string) {
 	return all, mirrored
 }
 
-// logMeta is (de)serialized to/from JSON in LockBackend as [storedConfig].Logs.
+// logMeta is stored in LockBackend as a [storedLog].
 type logMeta struct {
-	Verifiers []serializableVerifier
+	Verifiers []logVerifier
 
 	// If Mirror is true, this log can use the c2sp.org/tlog-mirror endpoints.
 	// [logState.checkpoint] is the pending checkpoint, signed by the witness
@@ -224,32 +238,59 @@ func newLogState(origin string) *logState {
 	return &logState{origin: origin, nextEntry: -1}
 }
 
-type serializableVerifier struct {
+type logVerifier struct {
 	vkey string
 	note.Verifier
 }
 
-func (s serializableVerifier) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.vkey)
+// storedConfig is stored as JSON in LockBackend at [backendKeyForConfig].
+type storedConfig struct {
+	// The keys "logs" and "log_meta" are reserved by older config formats.
+	Logs map[string]storedLog `json:"origins"`
 }
 
-func (s *serializableVerifier) UnmarshalJSON(data []byte) error {
-	var vkey string
-	if err := json.Unmarshal(data, &vkey); err != nil {
-		return err
+type storedLog struct {
+	// Keys are the hex-encoded SHA-256 hashes of the vkeys of the log.
+	//
+	// Each vkey is stored once in LockBackend, at [backendKeyForLogKey]. The
+	// logs of a CA share one ML-DSA-44 key, and the config of a witness with
+	// hundreds of logs has to fit in a DynamoDB item.
+	Keys []string
+
+	Mirror bool
+}
+
+func newStoredConfig(meta map[string]logMeta) *storedConfig {
+	stored := &storedConfig{Logs: make(map[string]storedLog, len(meta))}
+	for origin, l := range meta {
+		keys := make([]string, 0, len(l.Verifiers))
+		for _, v := range l.Verifiers {
+			hash := sha256.Sum256([]byte(v.vkey))
+			keys = append(keys, hex.EncodeToString(hash[:]))
+		}
+		stored.Logs[origin] = storedLog{Keys: keys, Mirror: l.Mirror}
 	}
+	return stored
+}
+
+func fetchLogKey(ctx context.Context, config *Config, hash string) (logVerifier, error) {
+	h, err := hex.DecodeString(hash)
+	if err != nil || len(h) != sha256.Size {
+		return logVerifier{}, fmt.Errorf("invalid key hash %q", hash)
+	}
+	stored, err := config.Lock.Fetch(ctx, backendKeyForLogKey(config, [sha256.Size]byte(h)))
+	if err != nil {
+		return logVerifier{}, err
+	}
+	if sha256.Sum256(stored.Bytes()) != [sha256.Size]byte(h) {
+		return logVerifier{}, fmt.Errorf("stored key doesn't match hash %q", hash)
+	}
+	vkey := string(stored.Bytes())
 	v, err := newLogVerifier(vkey)
 	if err != nil {
-		return err
+		return logVerifier{}, err
 	}
-	s.vkey = vkey
-	s.Verifier = v
-	return nil
-}
-
-type storedConfig struct {
-	// The key "logs" is reserved by the pre-mirror config format.
-	Logs map[string]logMeta `json:"log_meta"`
+	return logVerifier{vkey: vkey, Verifier: v}, nil
 }
 
 type parsedCheckpoint struct {
@@ -390,13 +431,23 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
 		return nil, fmt.Errorf("couldn't parse stored witness config: %w", err)
 	}
 
-	w.meta = stored.Logs
-	if w.meta == nil {
-		w.meta = make(map[string]logMeta)
-	}
-
+	w.meta = make(map[string]logMeta, len(stored.Logs))
 	w.logs = make(map[string]*logState, len(stored.Logs))
-	for origin := range stored.Logs {
+	verifiers := make(map[string]logVerifier)
+	for origin, l := range stored.Logs {
+		meta := logMeta{Mirror: l.Mirror}
+		for _, hash := range l.Keys {
+			v, ok := verifiers[hash]
+			if !ok {
+				v, err = fetchLogKey(ctx, config, hash)
+				if err != nil {
+					return nil, fmt.Errorf("couldn't fetch key of log %q: %w", origin, err)
+				}
+				verifiers[hash] = v
+			}
+			meta.Verifiers = append(meta.Verifiers, v)
+		}
+		w.meta[origin] = meta
 		w.logs[origin] = newLogState(origin)
 	}
 
@@ -528,8 +579,7 @@ func (w *Witness) AddLogs(ctx context.Context, list string, logs []Log) error {
 	if err != nil {
 		return fmt.Errorf("couldn't fetch existing witness config from backend: %w", err)
 	}
-	stored := &storedConfig{Logs: newMeta}
-	newConfig, err := json.Marshal(stored)
+	newConfig, err := json.Marshal(newStoredConfig(newMeta))
 	if err != nil {
 		return fmt.Errorf("couldn't marshal updated witness config: %w", err)
 	}
@@ -561,7 +611,7 @@ func (w *Witness) addLog(ctx context.Context, meta map[string]logMeta, list stri
 
 	l, ok := meta[log.Origin]
 	if ok {
-		if !slices.ContainsFunc(l.Verifiers, func(v serializableVerifier) bool {
+		if !slices.ContainsFunc(l.Verifiers, func(v logVerifier) bool {
 			return v.vkey == log.VKey
 		}) {
 			return fmt.Errorf("listed with vkey %q, but already configured with a different key", log.VKey)
@@ -580,7 +630,15 @@ func (w *Witness) addLog(ctx context.Context, meta map[string]logMeta, list stri
 		if _, err := w.c.Lock.Fetch(ctx, backendKeyForCheckpoint(w.c, log.Origin)); err != nil {
 			return fmt.Errorf("couldn't fetch empty checkpoint: %w (Create() error: %q)", err, createErr)
 		}
-		l = logMeta{Verifiers: []serializableVerifier{{vkey: log.VKey, Verifier: v}}}
+
+		// Create() fails if another log has the same key.
+		hash := sha256.Sum256([]byte(log.VKey))
+		createErr = w.c.Lock.Create(ctx, backendKeyForLogKey(w.c, hash), []byte(log.VKey))
+		if _, err := fetchLogKey(ctx, w.c, hex.EncodeToString(hash[:])); err != nil {
+			return fmt.Errorf("couldn't fetch stored key: %w (Create() error: %q)", err, createErr)
+		}
+
+		l = logMeta{Verifiers: []logVerifier{{vkey: log.VKey, Verifier: v}}}
 	}
 
 	if log.Mirror && !l.Mirror {

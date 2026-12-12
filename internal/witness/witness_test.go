@@ -964,6 +964,49 @@ func TestAddLogs(t *testing.T) {
 	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 }
 
+func TestStoredLogKeys(t *testing.T) {
+	ctx := context.Background()
+	w := newTestMirrorWitness(t)
+	_, vkey, err := note.GenerateKey(rand.Reader, "example.com/ca")
+	fatalIfErr(t, err)
+	addTestLogs(t, w,
+		Log{Origin: "example.com/ca/1", VKey: vkey},
+		Log{Origin: "example.com/ca/2", VKey: vkey})
+
+	// The key is stored once, and the config only has its hash.
+	config, err := w.c.Lock.Fetch(ctx, backendKeyForConfig(w.c))
+	fatalIfErr(t, err)
+	if strings.Contains(string(config.Bytes()), vkey) {
+		t.Errorf("stored config includes the vkey: %s", config.Bytes())
+	}
+	hash := sha256.Sum256([]byte(vkey))
+	if !strings.Contains(string(config.Bytes()), hex.EncodeToString(hash[:])) {
+		t.Errorf("stored config doesn't include the vkey hash: %s", config.Bytes())
+	}
+	key, err := w.c.Lock.Fetch(ctx, backendKeyForLogKey(w.c, hash))
+	fatalIfErr(t, err)
+	if string(key.Bytes()) != vkey {
+		t.Errorf("stored key is %q, want %q", key.Bytes(), vkey)
+	}
+
+	w = restartWitness(t, w)
+	for _, origin := range []string{"example.com/ca/1", "example.com/ca/2"} {
+		l, ok := w.metaForOrigin(origin)
+		if !ok || len(l.Verifiers) != 1 || l.Verifiers[0].vkey != vkey {
+			t.Errorf("log %q was not loaded with its key", origin)
+		}
+	}
+
+	// A stored key that doesn't match its hash is not used.
+	_, otherKey, err := note.GenerateKey(rand.Reader, "example.com/ca")
+	fatalIfErr(t, err)
+	_, err = w.c.Lock.Replace(ctx, key, []byte(otherKey))
+	fatalIfErr(t, err)
+	if _, err := NewWitness(ctx, w.c); err == nil {
+		t.Error("NewWitness loaded a key that doesn't match its hash")
+	}
+}
+
 func testLogHandler(t testing.TB) slog.Handler {
 	return slog.NewTextHandler(writerFunc(func(p []byte) (n int, err error) {
 		t.Logf("%s", p)
