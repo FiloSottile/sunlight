@@ -230,7 +230,7 @@ type logState struct {
 
 	// nextEntry and mirrorCheckpoint should be accessed using
 	// [logState.mirrorCheckpointLocked].
-	nextEntry        int64                  // can be -1 if mirrorCheckpoint is nil
+	nextEntry        int64                  // can be -1 if not set yet
 	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
 }
 
@@ -327,6 +327,9 @@ func (l *logState) checkpointLocked(ctx context.Context, w *Witness) (*parsedChe
 // It also populates l.nextEntry with the tree size if the mirror checkpoint had
 // not been fetched before, and returns nextEntry. This loses uncommitted
 // progress on witness restart, but avoids tracking additional state.
+//
+// If there is no mirror checkpoint yet, nextEntry is -1 until
+// [Witness.startMirror] sets it.
 func (l *logState) mirrorCheckpointLocked(ctx context.Context, w *Witness) (*parsedCheckpoint, int64, error) {
 	if l.mirrorCheckpoint == nil {
 		lock, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, l.origin))
@@ -340,7 +343,7 @@ func (l *logState) mirrorCheckpointLocked(ctx context.Context, w *Witness) (*par
 		return nil, 0, err
 	}
 	w.m.MirrorSize.WithLabelValues(l.origin).Set(float64(p.N))
-	if l.nextEntry == -1 {
+	if l.nextEntry == -1 && len(p.Bytes) != 0 {
 		l.nextEntry = p.N
 		w.m.MirrorNextEntry.WithLabelValues(l.origin).Set(float64(p.N))
 	}
@@ -489,6 +492,17 @@ type Log struct {
 
 	// Mirror is whether the log can use the c2sp.org/tlog-mirror endpoints.
 	Mirror bool
+
+	// MinIndex is the index of the first entry to mirror, if the witness
+	// didn't mirror any entry of the log yet.
+	//
+	// The mirror starts at the previous multiple of 256. If MinIndex is
+	// math.MaxInt64, the mirror starts at the current size of the log.
+	MinIndex int64
+
+	// Prefix is the c2sp.org/tlog-tiles URL prefix of the log. It is only
+	// used to start mirroring at MinIndex, if MinIndex is not zero.
+	Prefix string
 }
 
 // PullLogList reads the c2sp.org/tlog-list log list at url, an HTTPS URL or a
@@ -556,6 +570,10 @@ func (w *Witness) PullLogList(ctx context.Context, url string, mirror bool) (err
 // on with the others. In particular, AddLogs skips a log if the witness
 // already knows its origin with a different key.
 //
+// AddLogs also gets the mirrored logs ready for add-entries requests, see
+// [Witness.startMirror]. If that fails, AddLogs does not return an error, but
+// logs the reason, and the next call to AddLogs tries again.
+//
 // list is the source of the logs, for log lines and metrics.
 func (w *Witness) AddLogs(ctx context.Context, list string, logs []Log) error {
 	w.addMu.Lock()
@@ -566,10 +584,13 @@ func (w *Witness) AddLogs(ctx context.Context, list string, logs []Log) error {
 	w.logsMu.RUnlock()
 
 	var skipped int
+	var mirrored []Log
 	for _, log := range logs {
 		if err := w.addLog(ctx, newMeta, list, log); err != nil {
 			w.c.Log.ErrorContext(ctx, "skipping log", "origin", log.Origin, "list", list, "err", err)
 			skipped++
+		} else if log.Mirror {
+			mirrored = append(mirrored, log)
 		}
 	}
 
@@ -588,16 +609,23 @@ func (w *Witness) AddLogs(ctx context.Context, list string, logs []Log) error {
 	}
 
 	w.logsMu.Lock()
-	defer w.logsMu.Unlock()
 	for origin := range newMeta {
 		if _, ok := w.logs[origin]; !ok {
 			w.logs[origin] = newLogState(origin)
 		}
 	}
 	w.meta = newMeta
+	w.logsMu.Unlock()
 	w.m.KnownLogs.Set(float64(len(newMeta)))
 	w.m.MirroredLogs.Set(float64(countMirrored(newMeta)))
 	w.m.ListSkippedLogs.WithLabelValues(list).Set(float64(skipped))
+
+	for _, log := range mirrored {
+		if err := w.startMirror(ctx, log); err != nil {
+			w.c.Log.ErrorContext(ctx, "failed to start mirroring log", "origin", log.Origin, "list", list, "err", err)
+			w.m.MirrorStartErrors.WithLabelValues(log.Origin).Inc()
+		}
+	}
 	return nil
 }
 
@@ -709,6 +737,7 @@ var errExtensions = fmtErrorf("invalid checkpoint: extension lines are not suppo
 var errProof = fmtErrorf("bad consistency proof")
 var errNotMirrored = fmtErrorf("log is not mirrored")
 var errNoPendingCheckpoint = fmtErrorf("no pending checkpoint for log")
+var errNotStarted = fmtErrorf("mirror is not ready for log")
 var errInvalidProof = fmtErrorf("invalid proof")
 var errMissingBody = fmtErrorf("missing or truncated request body")
 
@@ -1178,6 +1207,9 @@ func (w *Witness) serveAddEntries(rw http.ResponseWriter, r *http.Request) {
 	case errNotMirrored:
 		http.Error(rw, err.Error(), http.StatusForbidden)
 		return
+	case errNotStarted:
+		http.Error(rw, err.Error(), http.StatusServiceUnavailable)
+		return
 	}
 	var mirrorConflict *mirrorConflictError
 	if errors.As(err, &mirrorConflict) {
@@ -1261,6 +1293,9 @@ func (w *Witness) processAddEntriesMetadata(ctx context.Context, origin string, 
 	mirrorCheckpoint, nextEntry, err := l.mirrorCheckpointLocked(ctx, w)
 	if err != nil {
 		return nil, fmtErrorf("internal error: couldn't fetch mirror checkpoint for known log")
+	}
+	if nextEntry == -1 {
+		return nil, errNotStarted
 	}
 
 	if mirrorCheckpoint.N > pendingCheckpoint.N {

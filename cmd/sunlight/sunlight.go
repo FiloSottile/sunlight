@@ -499,9 +499,11 @@ func mtcIssuerLogs(list *cosigners.List, realm string) []witness.Log {
 		}
 		for _, log := range issuer.Logs() {
 			logs = append(logs, witness.Log{
-				Origin: log.Origin,
-				VKey:   issuer.Verifier.String(),
-				Mirror: true,
+				Origin:   log.Origin,
+				VKey:     issuer.Verifier.String(),
+				Mirror:   true,
+				MinIndex: log.MinIndex,
+				Prefix:   log.Prefix,
 			})
 		}
 	}
@@ -1131,7 +1133,8 @@ func main() {
 			ticker := time.NewTicker(15 * time.Minute)
 			for {
 				ctx, cancel := context.WithTimeout(sequencerContext, 5*time.Minute)
-				// MTC logs are added first.
+				// MTC logs are added first, so that a log that is also in a
+				// log list starts at its minimum index.
 				if mtcCosigners != nil && mtcCosigners.List() != nil {
 					logs := mtcIssuerLogs(mtcCosigners.List(), c.Witness.MTCRealm)
 					if err := w.AddLogs(ctx, mtcCosignersURL, logs); err != nil {

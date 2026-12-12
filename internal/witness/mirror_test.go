@@ -370,6 +370,14 @@ func checkMirrorSigs(t *testing.T, w *Witness, log *testMirrorLog, size int64, b
 // full tile, which clients are expected to use instead.
 func checkMirrorTree(t *testing.T, w *Witness, log *testMirrorLog, size int64) {
 	t.Helper()
+	checkMirrorTreeFrom(t, w, log, size, 0)
+}
+
+// checkMirrorTreeFrom is like checkMirrorTree, for a mirror that started at
+// minIndex. Per c2sp.org/tlog-tiles, the tiles that end at or before the
+// minimum index may be missing.
+func checkMirrorTreeFrom(t *testing.T, w *Witness, log *testMirrorLog, size, minIndex int64) {
+	t.Helper()
 	ctx := context.Background()
 	prefix := "mirror/" + OriginHash(log.origin) + "/"
 
@@ -421,6 +429,9 @@ func checkMirrorTree(t *testing.T, w *Witness, log *testMirrorLog, size int64) {
 	}
 
 	for _, tile := range tlog.NewTiles(torchwood.TileHeight, 0, size) {
+		if end := (tile.N + 1) << (torchwood.TileHeight * (tile.L + 1)); end <= minIndex {
+			continue
+		}
 		want, err := tlog.ReadTileData(tile, log.tree)
 		fatalIfErr(t, err)
 		data := fetchTile(tile)
@@ -429,7 +440,7 @@ func checkMirrorTree(t *testing.T, w *Witness, log *testMirrorLog, size int64) {
 		}
 	}
 
-	for i := int64(0); i*256 < size; i++ {
+	for i := minIndex / 256; i*256 < size; i++ {
 		tile := tlog.Tile{H: torchwood.TileHeight, L: -1, N: i, W: int(min(256, size-i*256))}
 		gz, err := gzip.NewReader(bytes.NewReader(fetchTile(tile)))
 		fatalIfErr(t, err)
@@ -2128,11 +2139,17 @@ func TestMirrorTicketUploadOvertaken(t *testing.T) {
 
 // restartWitness simulates a witness restart: a new Witness on the same
 // backends, losing all in-memory state, including the next entry values
-// (which reset to the mirror checkpoint sizes) and the ticket AEAD key.
+// (which reset to the mirror checkpoint sizes) and the ticket AEAD key. The
+// logs are added again, like the log lists are pulled at startup.
 func restartWitness(t *testing.T, w *Witness) *Witness {
 	t.Helper()
 	w2, err := NewWitness(context.Background(), w.c)
 	fatalIfErr(t, err)
+	all, _ := w.Logs()
+	for _, origin := range all {
+		l, _ := w.metaForOrigin(origin)
+		addTestLogs(t, w2, Log{Origin: origin, VKey: l.Verifiers[0].vkey, Mirror: l.Mirror})
+	}
 	return w2
 }
 

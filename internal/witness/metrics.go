@@ -17,9 +17,10 @@ type metrics struct {
 	AddCheckpointCount *prometheus.CounterVec
 	SignSubtreeCount   *prometheus.CounterVec
 
-	MirrorSize      *prometheus.GaugeVec
-	MirrorNextEntry *prometheus.GaugeVec
-	AddEntriesCount *prometheus.CounterVec
+	MirrorSize        *prometheus.GaugeVec
+	MirrorNextEntry   *prometheus.GaugeVec
+	MirrorStartErrors *prometheus.CounterVec
+	AddEntriesCount   *prometheus.CounterVec
 
 	MirrorEntries          *prometheus.CounterVec
 	MirrorTiles            *prometheus.CounterVec
@@ -80,6 +81,13 @@ func initMetrics() metrics {
 			prometheus.GaugeOpts{
 				Name: "mirror_next_entry",
 				Help: "Number of entries durably uploaded to the mirror, at or ahead of the mirror checkpoint, by log origin.",
+			},
+			[]string{"origin"},
+		),
+		MirrorStartErrors: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "mirror_start_errors_total",
+				Help: "Number of failed attempts to start mirroring a log, by log origin.",
 			},
 			[]string{"origin"},
 		),

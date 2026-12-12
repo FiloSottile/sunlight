@@ -959,8 +959,9 @@ func TestAddLogs(t *testing.T) {
 	addTestLogs(t, w, Log{Origin: "example.com/b", VKey: keyB})
 	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 
-	// The logs survive a restart.
-	w = restartWitness(t, w)
+	// The logs are loaded again at the next start.
+	w, err := NewWitness(ctx, w.c)
+	fatalIfErr(t, err)
 	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 }
 
@@ -989,7 +990,8 @@ func TestStoredLogKeys(t *testing.T) {
 		t.Errorf("stored key is %q, want %q", key.Bytes(), vkey)
 	}
 
-	w = restartWitness(t, w)
+	w, err = NewWitness(ctx, w.c)
+	fatalIfErr(t, err)
 	for _, origin := range []string{"example.com/ca/1", "example.com/ca/2"} {
 		l, ok := w.metaForOrigin(origin)
 		if !ok || len(l.Verifiers) != 1 || l.Verifiers[0].vkey != vkey {
