@@ -1,0 +1,408 @@
+{
+  "timestamp": "2026-12-02T14:00:00Z",
+  "version": "7.0.0",
+  "operators": [
+    {
+      "name": "mtcs.dev Test CA Operator",
+      "email": [
+        "mtc-ca@mtcs.dev"
+      ]
+    },
+    {
+      "name": "mtcs.dev Test Mirror Operator",
+      "email": [
+        "mtc-mirror@mtcs.dev"
+      ]
+    },
+    {
+      "name": "TrustAsia",
+      "email": [
+        "mtc@trustasia.com"
+      ]
+    },
+    {
+      "name": "Geomys",
+      "email": [
+        "mtc@geomys.org"
+      ]
+    },
+    {
+      "name": "DigiCert, Inc.",
+      "email": [
+        "plants.labs@digicert.com"
+      ]
+    },
+    {
+      "name": "Sectigo",
+      "email": [
+        "mtcops@sectigo.com"
+      ]
+    },
+    {
+      "name": "NAVER Cloud Trust Services Corp.",
+      "email": [
+        "dl_rootca@navercorp.com"
+      ]
+    }
+  ],
+  "issuers": [
+    {
+      "friendly_name": "mtcs.dev Test CA 2",
+      "base_id": "11129.11.99.3",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-11-12T02:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "mtcs.dev Test CA Operator",
+          "operator_start": "2026-11-12T02:00:00Z"
+        }
+      ],
+      "base_url": "https://ca1.test.mtcs.dev",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "7bbfaa42246a53c5ef3371bda4bf980258584467bf914967365c52795481030a",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "TrustAsia Test CA 3",
+      "base_id": "44494.3.1.3",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "TrustAsia",
+          "operator_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "base_url": "https://log.mtc-staging.trustasia.com/44494.3.1.3",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "1ee24d5bd7f8bc65a681fdbfec5d6f0ffa4938ee6987a7b3dba2ad51c8821a9f",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "TrustAsia Test CA 4",
+      "base_id": "44494.3.1.4",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "TrustAsia",
+          "operator_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "base_url": "https://log.mtc-staging.trustasia.com/44494.3.1.4",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 4060800,
+      "key_sha256": "9b936f69cb8c91672ee00be6263803cba9f3edb8d77c1f050c2f4ac9cf1d5a27",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "DigiCert Test CA 1",
+      "base_id": "52580.200109.2.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "DigiCert, Inc.",
+          "operator_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "base_url": "https://phase2.mtc.digicert.dev/plants",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "076eb2033f69185f7ac2b4de9595cddfacf747c9fa6dbd20bd432c2fd55ff06e",
+      "min_log_number": 3,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "Sectigo Test CA 1",
+      "base_id": "6449.5.2.1.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-11-17T21:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Sectigo",
+          "operator_start": "2026-11-17T21:00:00Z"
+        }
+      ],
+      "base_url": "https://loga.mon.mtclabs.sectigo.com",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 4060800,
+      "key_sha256": "ca34422881aff6404eb41588f6e06bcf5c2bf4e175012972e6fe224015f942e1",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "NAVER Cloud Trust Services Test CA 1",
+      "base_id": "67775.1.1.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-11-30T15:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "NAVER Cloud Trust Services Corp.",
+          "operator_start": "2026-11-30T15:00:00Z"
+        }
+      ],
+      "base_url": "https://mtc-ca.automation.navercloudtrust.com",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "b8d794afd03fb45613a0fa9f03dae175a304b192b77c06164ab21df6a5be89eb",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "Geomys Magnolia Test CA 1",
+      "base_id": "66252.128.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Geomys",
+          "operator_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "base_url": "https://testing-1.magnolia-ca.dev/log",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "852ee640bed12028c882148c4bd9c883607adafc8c924f96727a65b8d784696a",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "Geomys Magnolia Test CA 2",
+      "base_id": "66252.128.2",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Geomys",
+          "operator_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "base_url": "https://testing-2.magnolia-ca.dev/log",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "2a0b42988f4675d35749e4725c4db76dac6f0a97473892e7beada8375cb3e7c8",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "Geomys Magnolia Test CA 3",
+      "base_id": "66252.128.3",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Geomys",
+          "operator_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "base_url": "https://testing-3.magnolia-ca.dev/log",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "3d4096269439d8a362dc7f31a01c1b79a32a9f44de8d2656cc782c7f42c7d0d7",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    },
+    {
+      "friendly_name": "Geomys Magnolia Test CA 4",
+      "base_id": "66252.128.4",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Geomys",
+          "operator_start": "2026-12-02T13:00:00Z"
+        }
+      ],
+      "base_url": "https://testing-4.magnolia-ca.dev/log",
+      "type": "ISSUER",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "max_cert_lifetime_seconds": 604800,
+      "key_sha256": "05d778e6ad2b75054a62cc640f4ec77f90e9b20c1d121a23de2a813429ff0c2d",
+      "min_log_number": 1,
+      "spec_version": "DRAFT07"
+    }
+  ],
+  "mirrors": [
+    {
+      "friendly_name": "mtcs.dev Test Mirror 2",
+      "base_id": "11129.11.99.4",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-11-12T02:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "mtcs.dev Test Mirror Operator",
+          "operator_start": "2026-11-12T02:00:00Z"
+        }
+      ],
+      "base_url": "https://mirror1.test.mtcs.dev/mirror",
+      "submission_prefix": "https://mirror1.test.mtcs.dev",
+      "type": "MIRROR",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "key_sha256": "2074c3292751cd41e2358bc62570baba9c52e786a3561fbfe6aafc48c45fdf8b"
+    },
+    {
+      "friendly_name": "TrustAsia Test Mirror 1",
+      "base_id": "44494.3.2.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-08-19T18:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "TrustAsia",
+          "operator_start": "2026-08-19T18:00:00Z"
+        }
+      ],
+      "base_url": "https://mirror.mtc-staging.trustasia.com/monitoring",
+      "submission_prefix": "https://mirror.mtc-staging.trustasia.com",
+      "type": "MIRROR",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "key_sha256": "14ec38a7d66589bd60d24aa88194c2ab8ebbf89c817b8ec12802c4bd5de2d6f1"
+    },
+    {
+      "friendly_name": "Geomys Test Mirror 1",
+      "base_id": "66252.128.0",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-08-19T18:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Geomys",
+          "operator_start": "2026-08-19T18:00:00Z"
+        }
+      ],
+      "base_url": "https://witness.navigli.skylight.geomys.org/mirror",
+      "submission_prefix": "https://witness.navigli.sunlight.geomys.org",
+      "type": "MIRROR",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "key_sha256": "ed9b91b23c895a940807816c3c1bca85c28d62959bc349e2b571d2c3ea9e4cce"
+    },
+    {
+      "friendly_name": "DigiCert Test Mirror 1",
+      "base_id": "52580.200109.2.1000",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "DigiCert, Inc.",
+          "operator_start": "2026-10-29T16:00:00Z"
+        }
+      ],
+      "base_url": "https://phase2.mtc.digicert.dev/plants/mirror",
+      "submission_prefix": "https://phase2.mtc.digicert.dev/plants/mirror",
+      "type": "MIRROR",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "key_sha256": "ce0c09cb2049bb2e1495526023158e57839df8fbce04ceabd9694480700eaa58"
+    },
+    {
+      "friendly_name": "Sectigo Test Mirror 1",
+      "base_id": "6449.5.2.2.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-11-17T21:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "Sectigo",
+          "operator_start": "2026-11-17T21:00:00Z"
+        }
+      ],
+      "base_url": "https://mirrora.mon.mtclabs.sectigo.com",
+      "submission_prefix": "https://mirrora.sub.mtclabs.sectigo.com",
+      "type": "MIRROR",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "key_sha256": "bb42401284016e3b2f7775eeae53e84b19033db4c9194411d8d90674667b599e"
+    },
+    {
+      "friendly_name": "NAVER Cloud Trust Services Test Mirror 1",
+      "base_id": "67775.1.2.1",
+      "state_history": [
+        {
+          "state": "USABLE",
+          "state_start": "2026-11-30T15:00:00Z"
+        }
+      ],
+      "operator_history": [
+        {
+          "name": "NAVER Cloud Trust Services Corp.",
+          "operator_start": "2026-11-30T15:00:00Z"
+        }
+      ],
+      "base_url": "https://mtc-mirror.automation.navercloudtrust.com/mirror",
+      "submission_prefix": "https://mtc-mirror.automation.navercloudtrust.com",
+      "type": "MIRROR",
+      "realm": "UNTRUSTED_VALIDATION_ONLY",
+      "key_sha256": "d258f22476829a0133fc87fe0b253e70e324e72ae3a4cd085a03302dcb27d41c"
+    }
+  ]
+}
