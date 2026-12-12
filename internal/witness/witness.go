@@ -122,11 +122,14 @@ type Witness struct {
 
 	// logs and meta are indexed by log origin. They must be accessed and
 	// updated under logsMu. A copy of meta is stored in LockBackend as
-	// [storedConfig]. Logs are updated additively by [Witness.PullLogList],
+	// [storedConfig]. Logs are updated additively by [Witness.AddLogs],
 	// and entries of logs must never be removed or replaced.
 	logsMu sync.RWMutex
 	meta   map[string]logMeta
 	logs   map[string]*logState
+
+	// addMu serializes [Witness.AddLogs] calls.
+	addMu sync.Mutex
 }
 
 func (w *Witness) stateForOrigin(origin string) (*logState, bool) {
@@ -424,6 +427,22 @@ func countMirrored(meta map[string]logMeta) int {
 	return mirrored
 }
 
+// A Log is an input to [Witness.AddLogs].
+type Log struct {
+	// Origin is the origin of the log.
+	Origin string
+
+	// VKey is the verifier key of the log, a regular Ed25519 key or an
+	// ML-DSA-44 cosignature key.
+	VKey string
+
+	// Mirror is whether the log can use the c2sp.org/tlog-mirror endpoints.
+	Mirror bool
+}
+
+// PullLogList reads the c2sp.org/tlog-list log list at url, an HTTPS URL or a
+// file path, and adds its logs with [Witness.AddLogs]. If mirror is true, the
+// logs can use the c2sp.org/tlog-mirror endpoints.
 func (w *Witness) PullLogList(ctx context.Context, url string, mirror bool) (err error) {
 	defer func() {
 		if err != nil {
@@ -473,58 +492,33 @@ func (w *Witness) PullLogList(ctx context.Context, url string, mirror bool) (err
 	if err != nil {
 		return fmt.Errorf("failed to parse log list: %w", err)
 	}
+	for i := range logs {
+		logs[i].Mirror = mirror
+	}
+	return w.AddLogs(ctx, url, logs)
+}
 
-	w.logsMu.Lock()
+// AddLogs adds logs to the witness. Logs are never removed, and the key of a
+// known log never changes.
+//
+// If a log can't be added, AddLogs logs the reason, skips the log, and carries
+// on with the others. In particular, AddLogs skips a log if the witness
+// already knows its origin with a different key.
+//
+// list is the source of the logs, for log lines and metrics.
+func (w *Witness) AddLogs(ctx context.Context, list string, logs []Log) error {
+	w.addMu.Lock()
+	defer w.addMu.Unlock()
+
+	w.logsMu.RLock()
 	newMeta := maps.Clone(w.meta)
-	w.logsMu.Unlock()
-	for origin, vkey := range logs {
-		if origin == w.c.Name || (w.c.MirrorName != "" && origin == w.c.MirrorName) {
-			return fmt.Errorf("log origin %q collides with the witness or mirror cosigner name", origin)
-		}
+	w.logsMu.RUnlock()
 
-		// If the log is already known, check that the key didn't change,
-		// potentially upgrade to a mirror, and skip.
-		if l, ok := newMeta[origin]; ok {
-			if !slices.ContainsFunc(l.Verifiers, func(v serializableVerifier) bool {
-				return v.vkey == vkey
-			}) {
-				return fmt.Errorf("log %q is listed with vkey %q, but is already configured with a different key", origin, vkey)
-			}
-			if mirror && !l.Mirror {
-				createErr := w.c.Lock.Create(ctx, backendKeyForMirrorCheckpoint(w.c, origin), nil)
-				if _, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, origin)); err != nil {
-					return fmt.Errorf("couldn't fetch empty mirror checkpoint for log %q: %w (Create() error: %q)", origin, err, createErr)
-				}
-				l.Mirror = true
-				newMeta[origin] = l
-			}
-			continue
-		}
-
-		v, err := newLogVerifier(vkey)
-		if err != nil {
-			return fmt.Errorf("couldn't parse vkey %q for log %q: %w", vkey, origin, err)
-		}
-		w.c.Log.InfoContext(ctx, "adding new log to witness config", "origin", origin, "vkey", vkey,
-			"mirror", mirror, "list", url)
-
-		// Create() might fail if the log was previously configured and removed,
-		// or if a previous PullLogList crashed before persisting the new config.
-		createErr := w.c.Lock.Create(ctx, backendKeyForCheckpoint(w.c, origin), nil)
-		if _, err := w.c.Lock.Fetch(ctx, backendKeyForCheckpoint(w.c, origin)); err != nil {
-			return fmt.Errorf("couldn't fetch empty checkpoint for new log %q: %w (Create() error: %q)", origin, err, createErr)
-		}
-
-		if mirror {
-			createErr := w.c.Lock.Create(ctx, backendKeyForMirrorCheckpoint(w.c, origin), nil)
-			if _, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, origin)); err != nil {
-				return fmt.Errorf("couldn't fetch empty mirror checkpoint for new log %q: %w (Create() error: %q)", origin, err, createErr)
-			}
-		}
-
-		newMeta[origin] = logMeta{
-			Verifiers: []serializableVerifier{{vkey: vkey, Verifier: v}},
-			Mirror:    mirror,
+	var skipped int
+	for _, log := range logs {
+		if err := w.addLog(ctx, newMeta, list, log); err != nil {
+			w.c.Log.ErrorContext(ctx, "skipping log", "origin", log.Origin, "list", list, "err", err)
+			skipped++
 		}
 	}
 
@@ -553,6 +547,50 @@ func (w *Witness) PullLogList(ctx context.Context, url string, mirror bool) (err
 	w.meta = newMeta
 	w.m.KnownLogs.Set(float64(len(newMeta)))
 	w.m.MirroredLogs.Set(float64(countMirrored(newMeta)))
+	w.m.ListSkippedLogs.WithLabelValues(list).Set(float64(skipped))
+	return nil
+}
+
+func (w *Witness) addLog(ctx context.Context, meta map[string]logMeta, list string, log Log) error {
+	if log.Origin == w.c.Name || (w.c.MirrorName != "" && log.Origin == w.c.MirrorName) {
+		return errors.New("origin collides with the witness or mirror cosigner name")
+	}
+	if log.Mirror && w.sm == nil {
+		return errors.New("mirror is not configured")
+	}
+
+	l, ok := meta[log.Origin]
+	if ok {
+		if !slices.ContainsFunc(l.Verifiers, func(v serializableVerifier) bool {
+			return v.vkey == log.VKey
+		}) {
+			return fmt.Errorf("listed with vkey %q, but already configured with a different key", log.VKey)
+		}
+	} else {
+		v, err := newLogVerifier(log.VKey)
+		if err != nil {
+			return fmt.Errorf("couldn't parse vkey %q: %w", log.VKey, err)
+		}
+		w.c.Log.InfoContext(ctx, "adding new log to witness config", "origin", log.Origin, "vkey", log.VKey,
+			"mirror", log.Mirror, "list", list)
+
+		// Create() might fail if the log was previously configured and removed,
+		// or if a previous AddLogs crashed before persisting the new config.
+		createErr := w.c.Lock.Create(ctx, backendKeyForCheckpoint(w.c, log.Origin), nil)
+		if _, err := w.c.Lock.Fetch(ctx, backendKeyForCheckpoint(w.c, log.Origin)); err != nil {
+			return fmt.Errorf("couldn't fetch empty checkpoint: %w (Create() error: %q)", err, createErr)
+		}
+		l = logMeta{Verifiers: []serializableVerifier{{vkey: log.VKey, Verifier: v}}}
+	}
+
+	if log.Mirror && !l.Mirror {
+		createErr := w.c.Lock.Create(ctx, backendKeyForMirrorCheckpoint(w.c, log.Origin), nil)
+		if _, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, log.Origin)); err != nil {
+			return fmt.Errorf("couldn't fetch empty mirror checkpoint: %w (Create() error: %q)", err, createErr)
+		}
+		l.Mirror = true
+	}
+	meta[log.Origin] = l
 	return nil
 }
 
@@ -1707,8 +1745,8 @@ func readUint8(r io.Reader) (uint8, error) {
 	return buf[0], nil
 }
 
-func parseLogList(logList []byte) (map[string]string, error) {
-	logs := make(map[string]string)
+func parseLogList(logList []byte) ([]Log, error) {
+	var logs []Log
 	var sawHeader bool
 	var vkey, origin string
 	finalizeLogEntry := func() {
@@ -1728,11 +1766,11 @@ func parseLogList(logList []byte) (map[string]string, error) {
 		if origin == "" {
 			origin = v.Name()
 		}
-		if logs[origin] != "" {
+		if slices.ContainsFunc(logs, func(l Log) bool { return l.Origin == origin }) {
 			// Duplicate origin, skip.
 			return
 		}
-		logs[origin] = vkey
+		logs = append(logs, Log{Origin: origin, VKey: vkey})
 	}
 	for line := range strings.Lines(string(logList)) {
 		line = strings.TrimSpace(line)

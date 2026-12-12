@@ -27,8 +27,9 @@ type metrics struct {
 	MirrorDataTileSize     *prometheus.SummaryVec
 	MirrorDataTileGzipSize *prometheus.SummaryVec
 
-	ListPullErrors *prometheus.CounterVec
-	ListPullTime   *prometheus.GaugeVec
+	ListPullErrors  *prometheus.CounterVec
+	ListPullTime    *prometheus.GaugeVec
+	ListSkippedLogs *prometheus.GaugeVec
 
 	ReqCount    *prometheus.CounterVec
 	ReqInFlight *prometheus.GaugeVec
@@ -146,6 +147,13 @@ func initMetrics() metrics {
 			prometheus.GaugeOpts{
 				Name: "log_list_pull_timestamp_seconds",
 				Help: "Timestamp of the last successful pull of each log list.",
+			},
+			[]string{"list"},
+		),
+		ListSkippedLogs: prometheus.NewGaugeVec(
+			prometheus.GaugeOpts{
+				Name: "log_list_skipped_logs",
+				Help: "Number of logs of each list that were skipped the last time the list was applied.",
 			},
 			[]string{"list"},
 		),

@@ -52,16 +52,6 @@ func newTestMirrorWitness(t *testing.T, logs ...*testMirrorLog) *Witness {
 		Lock:       newMemLockBackend(),
 		Log:        slog.New(testLogHandler(t)),
 	}
-	states := make([]string, 0, len(logs))
-	for _, l := range logs {
-		states = append(states, fmt.Sprintf(`%q:{"Verifiers":[%q],"Mirror":true}`, l.origin, l.vkey))
-	}
-	configJSON := fmt.Appendf(nil, `{"log_meta":{%s}}`, strings.Join(states, ","))
-	fatalIfErr(t, config.Lock.Create(ctx, backendKeyForConfig(config), configJSON))
-	for _, l := range logs {
-		fatalIfErr(t, config.Lock.Create(ctx, backendKeyForCheckpoint(config, l.origin), nil))
-		fatalIfErr(t, config.Lock.Create(ctx, backendKeyForMirrorCheckpoint(config, l.origin), nil))
-	}
 	// Check the serving invariant on every mirror checkpoint signing,
 	// including by witnesses restarted with restartWitness.
 	mirrorKeys := make(map[[sha256.Size]byte]string)
@@ -72,6 +62,9 @@ func newTestMirrorWitness(t *testing.T, logs ...*testMirrorLog) *Witness {
 		backend: config.Backend, mirrorKeys: mirrorKeys, mirrorName: config.MirrorName}
 	w, err := NewWitness(ctx, config)
 	fatalIfErr(t, err)
+	for _, l := range logs {
+		addTestLogs(t, w, Log{Origin: l.origin, VKey: l.vkey, Mirror: true})
+	}
 	return w
 }
 
@@ -1743,11 +1736,9 @@ func TestMirrorNotMirrored(t *testing.T) {
 			Lock:       newMemLockBackend(),
 			Log:        slog.New(testLogHandler(t)),
 		}
-		configJSON := fmt.Appendf(nil, `{"log_meta":{%q:{"Verifiers":[%q]}}}`, log.origin, log.vkey)
-		fatalIfErr(t, config.Lock.Create(ctx, backendKeyForConfig(config), configJSON))
-		fatalIfErr(t, config.Lock.Create(ctx, backendKeyForCheckpoint(config, log.origin), nil))
 		w, err := NewWitness(ctx, config)
 		fatalIfErr(t, err)
+		addTestLogs(t, w, Log{Origin: log.origin, VKey: log.vkey})
 		code, body := postAddEntries(t, w, log.addEntriesBody(t, 0, 0, 0, nil, 0))
 		if code != http.StatusForbidden {
 			t.Errorf("got %d, want 403 (body %q)", code, body)

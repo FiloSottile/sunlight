@@ -189,7 +189,8 @@ type Config struct {
 		//
 		Secret string
 
-		// LogLists are the HTTPS URLs or file paths of witness network log lists.
+		// LogLists are the HTTPS URLs or file paths of c2sp.org/tlog-list log
+		// lists.
 		//
 		// Logs are pulled from the lists on startup, every 15 minutes, and on
 		// SIGHUP. The lists can only add logs, never remove them or change
@@ -224,7 +225,7 @@ type Config struct {
 		// witness will also act as a c2sp.org/tlog-mirror.
 		MirrorName string
 
-		// MirrorLogLists are the HTTPS URLs or file paths of witness network
+		// MirrorLogLists are the HTTPS URLs or file paths of c2sp.org/tlog-list
 		// log lists. Logs in these lists are allowed to use the mirror
 		// endpoints.
 		//

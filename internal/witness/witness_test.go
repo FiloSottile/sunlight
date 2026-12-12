@@ -133,14 +133,22 @@ func newTestWitness(t *testing.T, origin, vkey string) *Witness {
 		Lock:       newMemLockBackend(),
 		Log:        slog.New(testLogHandler(t)),
 	}
-	// Seed the stored config and the empty checkpoint entry, as PullLogList
-	// would, so NewWitness picks up the log.
-	configJSON := fmt.Appendf(nil, `{"log_meta":{%q:{"Verifiers":[%q]}}}`, origin, vkey)
-	fatalIfErr(t, config.Lock.Create(ctx, backendKeyForConfig(config), configJSON))
-	fatalIfErr(t, config.Lock.Create(ctx, backendKeyForCheckpoint(config, origin), nil))
 	w, err := NewWitness(ctx, config)
 	fatalIfErr(t, err)
+	addTestLogs(t, w, Log{Origin: origin, VKey: vkey})
 	return w
+}
+
+// addTestLogs adds logs to the witness with AddLogs, and checks that none of
+// them was skipped.
+func addTestLogs(t *testing.T, w *Witness, logs ...Log) {
+	t.Helper()
+	fatalIfErr(t, w.AddLogs(context.Background(), "test", logs))
+	for _, log := range logs {
+		if l, ok := w.metaForOrigin(log.Origin); !ok || log.Mirror && !l.Mirror {
+			t.Fatalf("AddLogs skipped %q", log.Origin)
+		}
+	}
 }
 
 // addCheckpoint posts an add-checkpoint request body to the witness Handler and
@@ -877,40 +885,83 @@ func TestForgedWitnessSigLineDoesNotPoisonState(t *testing.T) {
 	}
 }
 
-func TestPullLogListRejectsNameCollision(t *testing.T) {
+func TestPullLogListSkipsNameCollision(t *testing.T) {
 	ctx := context.Background()
 	w := newTestMirrorWitness(t)
 
 	// A log list is trusted config, but a log whose origin collides with the
 	// witness's or mirror's own cosigner name would blur the boundary between
 	// the signatures the log asserts and the cosignatures the witness attests.
-	// PullLogList must reject the whole list rather than adopt such a log.
-	writeList := func(t *testing.T, name string) string {
+	// PullLogList must skip such a log, and adopt the others.
+	writeList := func(t *testing.T, names ...string) string {
 		t.Helper()
-		_, vkey, err := note.GenerateKey(rand.Reader, name)
-		fatalIfErr(t, err)
+		list := "logs/v0\n"
+		for _, name := range names {
+			_, vkey, err := note.GenerateKey(rand.Reader, name)
+			fatalIfErr(t, err)
+			list += "vkey " + vkey + "\n"
+		}
 		path := filepath.Join(t.TempDir(), "logs.txt")
-		fatalIfErr(t, os.WriteFile(path, fmt.Appendf(nil, "logs/v0\nvkey %s\n", vkey), 0o600))
+		fatalIfErr(t, os.WriteFile(path, []byte(list), 0o600))
 		return path
 	}
 
+	list := writeList(t, "example.com/witness", "example.com/other", "example.com/mirror")
+	fatalIfErr(t, w.PullLogList(ctx, list, false))
 	for _, name := range []string{"example.com/witness", "example.com/mirror"} {
-		err := w.PullLogList(ctx, writeList(t, name), false)
-		if err == nil || !strings.Contains(err.Error(), "collides") {
-			t.Errorf("PullLogList with origin %q: got %v, want collision error", name, err)
-		}
 		if _, ok := w.metaForOrigin(name); ok {
 			t.Errorf("colliding origin %q was adopted into the witness config", name)
 		}
 	}
-
-	// A non-colliding log is still accepted.
-	if err := w.PullLogList(ctx, writeList(t, "example.com/other"), false); err != nil {
-		t.Errorf("PullLogList with non-colliding origin: unexpected error %v", err)
-	}
 	if _, ok := w.metaForOrigin("example.com/other"); !ok {
 		t.Error("non-colliding origin was not adopted into the witness config")
 	}
+}
+
+func TestAddLogs(t *testing.T) {
+	ctx := context.Background()
+	w := newTestMirrorWitness(t)
+	newKey := func(origin string) string {
+		t.Helper()
+		_, vkey, err := note.GenerateKey(rand.Reader, origin)
+		fatalIfErr(t, err)
+		return vkey
+	}
+	keyA, keyB := newKey("example.com/a"), newKey("example.com/b")
+	addTestLogs(t, w, Log{Origin: "example.com/a", VKey: keyA}, Log{Origin: "example.com/b", VKey: keyB})
+	checkLogs := func(wantAll, wantMirrored string) {
+		t.Helper()
+		all, mirrored := w.Logs()
+		if got := strings.Join(all, " "); got != wantAll {
+			t.Errorf("known logs are %q, want %q", got, wantAll)
+		}
+		if got := strings.Join(mirrored, " "); got != wantMirrored {
+			t.Errorf("mirrored logs are %q, want %q", got, wantMirrored)
+		}
+	}
+	checkLogs("example.com/a example.com/b", "")
+
+	// A log listed with a different key than the known one is skipped, and
+	// the logs after it are still added.
+	fatalIfErr(t, w.AddLogs(ctx, "second", []Log{
+		{Origin: "example.com/a", VKey: newKey("example.com/a"), Mirror: true},
+		{Origin: "example.com/b", VKey: keyB, Mirror: true},
+		{Origin: "example.com/c", VKey: "not a vkey"},
+		{Origin: "example.com/d", VKey: newKey("example.com/d"), Mirror: true},
+	}))
+	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
+	l, _ := w.metaForOrigin("example.com/a")
+	if len(l.Verifiers) != 1 || l.Verifiers[0].vkey != keyA {
+		t.Errorf("the key of a known log changed")
+	}
+
+	// A mirrored log stays mirrored when a list has it as witness-only.
+	addTestLogs(t, w, Log{Origin: "example.com/b", VKey: keyB})
+	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
+
+	// The logs survive a restart.
+	w = restartWitness(t, w)
+	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 }
 
 func testLogHandler(t testing.TB) slog.Handler {
