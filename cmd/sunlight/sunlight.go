@@ -52,6 +52,7 @@ import (
 	"filippo.io/keygen"
 	"filippo.io/mlockexe"
 	"filippo.io/sunlight/internal/clientaddr"
+	"filippo.io/sunlight/internal/cosigners"
 	"filippo.io/sunlight/internal/ctlog"
 	"filippo.io/sunlight/internal/heavyhitter"
 	"filippo.io/sunlight/internal/keylog"
@@ -236,6 +237,22 @@ type Config struct {
 		// Logs can appear in both these lists and LogLists, but their details
 		// must be consistent.
 		MirrorLogLists []string
+
+		// MTCCosigners is the path to a local directory where the mirror
+		// caches the MTC cosigners list published by the Chrome
+		// Quantum-resistant Root Program. It will be created if it doesn't
+		// already exist. Optional.
+		//
+		// If set, the mirror also mirrors the MTC logs: the issuance logs of
+		// the CAs in the list whose realm is MTCRealm. The list is fetched
+		// every hour.
+		//
+		// MTC logs are added before the logs of LogLists and MirrorLogLists.
+		MTCCosigners string
+
+		// MTCRealm is the realm of the CAs to mirror from the MTC cosigners
+		// list, either "PUBLICLY_TRUSTED" or "UNTRUSTED_VALIDATION_ONLY".
+		MTCRealm string
 	}
 
 	// BlockedSPKIs is a list of hex-encoded SHA-256 hashes of
@@ -466,6 +483,29 @@ type logInfo struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	} `json:"log_software"`
+}
+
+// mtcCosignersURL is the URL of the MTC cosigners list, for the homepage, log
+// lines, and metrics.
+const mtcCosignersURL = cosigners.PublishedURL + "/cosigners.json"
+
+// mtcIssuerLogs returns the MTC logs for the mirror to mirror: the issuance
+// logs of the CAs in the MTC cosigners list whose realm is realm.
+func mtcIssuerLogs(list *cosigners.List, realm string) []witness.Log {
+	var logs []witness.Log
+	for _, issuer := range list.Issuers {
+		if issuer.Realm != realm {
+			continue
+		}
+		for _, log := range issuer.Logs() {
+			logs = append(logs, witness.Log{
+				Origin: log.Origin,
+				VKey:   issuer.Verifier.String(),
+				Mirror: true,
+			})
+		}
+	}
+	return logs
 }
 
 // witnessInfo is used for the homepage and for /witness.v0.json and /mirror.v0.json.
@@ -1057,36 +1097,64 @@ func main() {
 			fatalError(logger, "failed to create witness", "err", err)
 		}
 
+		witnessMetrics := prometheus.WrapRegistererWithPrefix("witness_", sunlightMetrics)
+		witnessMetrics.MustRegister(w.Metrics()...)
+
+		var mtcCosigners *cosigners.Fetcher
+		mtcCosignersChanged := make(chan struct{}, 1)
+		if c.Witness.MTCCosigners != "" {
+			if c.Witness.MirrorName == "" {
+				fatalError(logger, "MTC cosigners list configured without mirror name")
+			}
+			if c.Witness.MTCRealm != cosigners.PubliclyTrusted && c.Witness.MTCRealm != cosigners.UntrustedValidationOnly {
+				fatalError(logger, "MTC realm must be PUBLICLY_TRUSTED or UNTRUSTED_VALIDATION_ONLY",
+					"realm", c.Witness.MTCRealm)
+			}
+			mtcCosigners, err = cosigners.Open(cosigners.Config{Dir: c.Witness.MTCCosigners, Logger: logger})
+			if err != nil {
+				fatalError(logger, "failed to open the MTC cosigners list", "err", err)
+			}
+			prometheus.WrapRegistererWithPrefix("mtc_", witnessMetrics).MustRegister(mtcCosigners.Metrics()...)
+			sequencerGroup.Go(func() error {
+				return mtcCosigners.Run(sequencerContext, func(*cosigners.List) {
+					select {
+					case mtcCosignersChanged <- struct{}{}:
+					default:
+					}
+				})
+			})
+		}
+
 		reloadChan := make(chan os.Signal, 1)
 		signal.Notify(reloadChan, syscall.SIGHUP)
 		sequencerGroup.Go(func() error {
-			for _, url := range c.Witness.LogLists {
-				if err := w.PullLogList(sequencerContext, url, false); err != nil {
-					logger.Error("failed to pull log list", "list", url, "err", err)
-				}
-			}
-			for _, url := range c.Witness.MirrorLogLists {
-				if err := w.PullLogList(sequencerContext, url, true); err != nil {
-					logger.Error("failed to pull mirror log list", "list", url, "err", err)
-				}
-			}
 			ticker := time.NewTicker(15 * time.Minute)
 			for {
-				select {
-				case <-sequencerContext.Done():
-					return sequencerContext.Err()
-				case <-reloadChan:
-				case <-ticker.C:
+				ctx, cancel := context.WithTimeout(sequencerContext, 5*time.Minute)
+				// MTC logs are added first.
+				if mtcCosigners != nil && mtcCosigners.List() != nil {
+					logs := mtcIssuerLogs(mtcCosigners.List(), c.Witness.MTCRealm)
+					if err := w.AddLogs(ctx, mtcCosignersURL, logs); err != nil {
+						logger.Error("failed to add MTC logs", "err", err)
+					}
 				}
 				for _, url := range c.Witness.LogLists {
-					if err := w.PullLogList(sequencerContext, url, false); err != nil {
+					if err := w.PullLogList(ctx, url, false); err != nil {
 						logger.Error("failed to pull log list", "list", url, "err", err)
 					}
 				}
 				for _, url := range c.Witness.MirrorLogLists {
-					if err := w.PullLogList(sequencerContext, url, true); err != nil {
+					if err := w.PullLogList(ctx, url, true); err != nil {
 						logger.Error("failed to pull mirror log list", "list", url, "err", err)
 					}
+				}
+				cancel()
+				select {
+				case <-sequencerContext.Done():
+					return sequencerContext.Err()
+				case <-reloadChan:
+				case <-mtcCosignersChanged:
+				case <-ticker.C:
 				}
 			}
 		})
@@ -1118,9 +1186,6 @@ func main() {
 			fatalError(logger, "missing witness MonitoringPrefix")
 		}
 		c.Witness.MonitoringPrefix = strings.TrimSuffix(c.Witness.MonitoringPrefix, "/")
-
-		witnessMetrics := prometheus.WrapRegistererWithPrefix("witness_", sunlightMetrics)
-		witnessMetrics.MustRegister(w.Metrics()...)
 
 		info, _ := debug.ReadBuildInfo()
 		mirrorVKey, _ := w.MirrorVerifierKey()
@@ -1177,6 +1242,9 @@ func main() {
 				LogLists:         c.Witness.MirrorLogLists,
 				PublicKeyDER:     pkix,
 				PublicKeyBase64:  base64.StdEncoding.EncodeToString(pkix),
+			}
+			if mtcCosigners != nil {
+				mi.LogLists = slices.Concat([]string{mtcCosignersURL}, mi.LogLists)
 			}
 			if id, ok := strings.CutPrefix(c.Witness.MirrorName, "oid/1.3.6.1.4.1."); ok {
 				mi.CosignerID = id
