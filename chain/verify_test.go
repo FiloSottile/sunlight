@@ -564,11 +564,11 @@ func TestChain(t *testing.T) {
 		{"root with the same name and another key, omitted", [][]byte{sameLeaf, same.intermediate.der}, "bad-signature", 1},
 		{"root with the same name and another key, included", [][]byte{sameLeaf, same.intermediate.der, same.root.der}, "bad-signature", 2},
 
-		// The root is looked up for the reissued certificate. It can't be
-		// added to a chain it is already in.
+		// The root takes the place of the reissued certificate, and what
+		// follows either of them is ignored.
 		{"reissued root", [][]byte{leaf, p.intermediate.der, reissued.der}, "", 0},
 		{"reissued root before the root", [][]byte{leaf, p.intermediate.der, reissued.der, p.root.der}, "", 0},
-		{"reissued root after the root", [][]byte{leaf, p.intermediate.der, p.root.der, reissued.der}, "duplicate-cert", 3},
+		{"reissued root after the root", [][]byte{leaf, p.intermediate.der, p.root.der, reissued.der}, "", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := p.verifier.Verify(tt.chain, false)
@@ -577,7 +577,9 @@ func TestChain(t *testing.T) {
 	}
 
 	t.Run("two trust anchors with the same name and key", func(t *testing.T) {
-		// The one that is not in the chain is the one that is added to it.
+		// A submitted trust anchor is used as it is. Any other certificate
+		// with their name and key is replaced with the first one added.
+		again := newCA(t, "Root", p.root.key, nil, nil)
 		for _, anchors := range [][][]byte{{p.root.der, reissued.der}, {reissued.der, p.root.der}} {
 			roots := &Roots{}
 			for _, der := range anchors {
@@ -585,14 +587,19 @@ func TestChain(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			again := newCA(t, "Root", p.root.key, nil, nil)
-			chain := [][]byte{leaf, p.intermediate.der, p.root.der, again.der}
-			verified, err := (&Verifier{Roots: roots, ExtKeyUsage: ServerAuth}).Verify(chain, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := append(slices.Clone(chain), reissued.der); !slices.EqualFunc(verified.Chain, want, bytes.Equal) {
-				t.Error("chain is not the submitted one and the trust anchor that was not in it")
+			v := &Verifier{Roots: roots, ExtKeyUsage: ServerAuth}
+			for _, tt := range []struct{ top, want []byte }{
+				{p.root.der, p.root.der},
+				{reissued.der, reissued.der},
+				{again.der, anchors[0]},
+			} {
+				verified, err := v.Verify([][]byte{leaf, p.intermediate.der, tt.top}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := [][]byte{leaf, p.intermediate.der, tt.want}; !slices.EqualFunc(verified.Chain, want, bytes.Equal) {
+					t.Error("chain does not end with the expected trust anchor")
+				}
 			}
 		}
 	})
@@ -606,49 +613,58 @@ func TestChain(t *testing.T) {
 	})
 }
 
-// TestSelfSigned checks that a self-signed certificate below the trust anchor
-// is accepted like any other certificate signed by the key of the one after
-// it. Other than the encoding of the signature, only the holder of that key
-// can make one.
-func TestSelfSigned(t *testing.T) {
+// TestChainEnd checks that the chain ends at the first certificate that has
+// the subject and the public key of a trust anchor, that the trust anchor
+// takes its place, and that what is submitted after it is ignored.
+func TestChainEnd(t *testing.T) {
 	p := newTestPKI(t)
 	leaf := p.leaf(t, nil)
-	accepted := func(t *testing.T, v *Verifier, chain, want [][]byte) {
-		t.Helper()
-		verified, err := v.Verify(chain, false)
-		if err != nil {
+	older := newCA(t, "Older Root", newKey(t), nil, nil)
+	cross := newCA(t, "Root", p.root.key, older, nil)
+	reissued := newCA(t, "Root", p.root.key, nil, nil)
+	// A cross-certificate with a signature that can't be verified.
+	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unverifiable := newCA(t, "Root", p.root.key, newCA(t, "Ed25519 Root", ed25519Key, nil, nil), nil)
+
+	both := &Roots{}
+	for _, der := range [][]byte{p.root.der, older.der} {
+		if err := both.Add(der); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.EqualFunc(verified.Chain, want, bytes.Equal) {
-			t.Errorf("verified chain of %d certificates is not the expected one of %d",
-				len(verified.Chain), len(want))
-		}
+	}
+	want := [][]byte{leaf, p.intermediate.der, p.root.der}
+	for _, tt := range []struct {
+		name  string
+		chain [][]byte
+	}{
+		{"trust anchor", [][]byte{leaf, p.intermediate.der, p.root.der}},
+		{"trust anchor, then its cross-certificate", [][]byte{leaf, p.intermediate.der, p.root.der, cross.der, older.der}},
+		{"cross-certificate", [][]byte{leaf, p.intermediate.der, cross.der}},
+		{"cross-certificate, then its issuer", [][]byte{leaf, p.intermediate.der, cross.der, older.der}},
+		{"reissued", [][]byte{leaf, p.intermediate.der, reissued.der}},
+		{"reissued, then the trust anchor", [][]byte{leaf, p.intermediate.der, reissued.der, p.root.der}},
+		{"signature that can't be verified", [][]byte{leaf, p.intermediate.der, unverifiable.der}},
+		{"followed by something that is not a certificate", [][]byte{leaf, p.intermediate.der, cross.der, []byte("older")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The result is the same if the issuer of the cross-certificate
+			// is a trust anchor too.
+			for _, roots := range []*Roots{p.verifier.Roots, both} {
+				verified, err := (&Verifier{Roots: roots, ExtKeyUsage: ServerAuth}).Verify(tt.chain, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.EqualFunc(verified.Chain, want, bytes.Equal) {
+					t.Errorf("verified chain of %d certificates is not leaf, intermediate, trust anchor", len(verified.Chain))
+				}
+			}
+		})
 	}
 
-	t.Run("trust anchor before its cross-certificate", func(t *testing.T) {
-		// The root is also issued by an older root, and both are trust
-		// anchors. A path builder that takes certificates with the same name
-		// and key for the same one does not find this chain.
-		older := newCA(t, "Older Root", newKey(t), nil, nil)
-		cross := newCA(t, "Root", p.root.key, older, nil)
-		roots := &Roots{}
-		for _, der := range [][]byte{p.root.der, older.der} {
-			if err := roots.Add(der); err != nil {
-				t.Fatal(err)
-			}
-		}
-		v := &Verifier{Roots: roots, ExtKeyUsage: ServerAuth}
-		chain := [][]byte{leaf, p.intermediate.der, p.root.der, cross.der, older.der}
-		accepted(t, v, chain, chain)
-		accepted(t, v, chain[:4], chain)
-	})
-
-	t.Run("reissued", func(t *testing.T) {
-		first := newCA(t, "Root", p.root.key, nil, nil)
-		second := newCA(t, "Root", p.root.key, nil, nil)
-		chain := [][]byte{leaf, p.intermediate.der, first.der, second.der}
-		accepted(t, p.verifier, chain, append(slices.Clone(chain), p.root.der))
-
+	t.Run("same name and another key", func(t *testing.T) {
 		forged := newCA(t, "Root", newKey(t), nil, nil)
 		_, err := p.verifier.Verify([][]byte{leaf, p.intermediate.der, forged.der}, false)
 		expect(t, err, "bad-signature", 2)
@@ -656,34 +672,13 @@ func TestSelfSigned(t *testing.T) {
 		expect(t, err, "bad-signature", 2)
 	})
 
-	t.Run("signature twin", func(t *testing.T) {
-		// An ECDSA signature (r, s) is also valid as (r, n-s), so anyone can
-		// make one other encoding of the root, and no more than one.
-		var cert struct {
-			TBSCertificate, SignatureAlgorithm asn1.RawValue
-			SignatureValue                     asn1.BitString
-		}
-		if _, err := asn1.Unmarshal(p.root.der, &cert); err != nil {
-			t.Fatal(err)
-		}
-		var signature struct{ R, S *big.Int }
-		if _, err := asn1.Unmarshal(cert.SignatureValue.Bytes, &signature); err != nil {
-			t.Fatal(err)
-		}
-		signature.S.Sub(elliptic.P256().Params().N, signature.S)
-		sig, err := asn1.Marshal(signature)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert.SignatureValue = asn1.BitString{Bytes: sig, BitLength: len(sig) * 8}
-		twin, err := asn1.Marshal(cert)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		chain := [][]byte{leaf, p.intermediate.der, twin, p.root.der}
-		accepted(t, p.verifier, chain, chain)
-		accepted(t, p.verifier, chain[:3], chain)
+	t.Run("trust anchor as the leaf", func(t *testing.T) {
+		// The trust anchor would be in the chain twice.
+		v := &Verifier{Roots: p.verifier.Roots}
+		_, err := v.Verify([][]byte{p.root.der}, false)
+		expect(t, err, "", 0)
+		_, err = v.Verify([][]byte{p.root.der, reissued.der}, false)
+		expect(t, err, "duplicate-cert", 1)
 	})
 }
 
@@ -739,6 +734,7 @@ func TestBlockedKeys(t *testing.T) {
 		{"intermediate", keyHash(p.intermediate.cert), [][]byte{leaf, p.intermediate.der}, "blocked-key", 1},
 		{"root, omitted", keyHash(p.root.cert), [][]byte{leaf, p.intermediate.der}, "blocked-key", 1},
 		{"root, included", keyHash(p.root.cert), [][]byte{leaf, p.intermediate.der, p.root.der}, "blocked-key", 2},
+		{"root, reissued", keyHash(p.root.cert), [][]byte{leaf, p.intermediate.der, newCA(t, "Root", p.root.key, nil, nil).der}, "blocked-key", 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			v := *p.verifier

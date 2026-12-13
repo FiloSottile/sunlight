@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -26,8 +27,8 @@ func FuzzVerify(f *testing.F) {
 			}
 			return
 		}
-		if len(verified.Chain) < 2 || !bytes.Equal(verified.Chain[0], leaf) || !bytes.Equal(verified.Chain[1], issuer) {
-			t.Fatal("verified chain is not the submitted one")
+		if n := len(verified.Chain) - 1; n < 1 || n > 2 || !slices.EqualFunc(verified.Chain[:n], chain[:n], bytes.Equal) {
+			t.Fatal("verified chain does not start like the submitted one")
 		}
 		if p.verifier.Roots.get(verified.Chain[len(verified.Chain)-1]) == nil {
 			t.Fatal("verified chain does not end with a trust anchor")
