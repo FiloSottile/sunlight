@@ -30,16 +30,16 @@ func main() {
 	logFlag := fs.String("log", "", "submission prefix for the log")
 	prefixFlag := fs.String("prefix", "", "legacy flag name for -log")
 	witnessFlag := fs.String("witness", "", "witness name")
-	mirrorFlag := fs.String("mirror", "", "mirror name, if -witness is set")
+	mirrorFlag := fs.String("mirror", "", "mirror name")
 	jsonFlag := fs.Bool("json", false, "output JSON instead of text")
 	fs.Parse(os.Args[1:])
 	if fs.NArg() != 0 || *fileFlag == "" {
-		fmt.Fprintln(os.Stderr, "usage: sunlight-keygen [-json] -f <seed file> [-log <submission prefix> | -witness <witness name> [-mirror <mirror name>]]")
+		fmt.Fprintln(os.Stderr, "usage: sunlight-keygen [-json] -f <seed file> [-log <submission prefix> | -witness <witness name> | -mirror <mirror name>]")
 		fs.PrintDefaults()
 		os.Exit(2)
 	}
-	if *witnessFlag != "" && (*logFlag != "" || *prefixFlag != "") {
-		log.Fatal("-witness can't be combined with -log or -prefix")
+	if (*witnessFlag != "" || *mirrorFlag != "") && (*logFlag != "" || *prefixFlag != "") {
+		log.Fatal("-witness and -mirror can't be combined with -log or -prefix")
 	}
 
 	type outputLine struct {
@@ -127,36 +127,45 @@ func main() {
 			PlaintextKey: "Witness vkey (ML-DSA-44)",
 			Value:        s.Verifier().String(),
 		})
-
-		if *mirrorFlag != "" {
-			if *mirrorFlag == *witnessFlag {
-				log.Fatal("mirror name must be different from witness name")
-			}
-			mirrorSecret := make([]byte, mldsa.PrivateKeySize)
-			if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte("sunlight ML-DSA-44 mirror key"),
-				[]byte(*mirrorFlag)), mirrorSecret); err != nil {
-				log.Fatal("failed to derive mirror ML-DSA-44 key:", err)
-			}
-			mirrorKey, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), mirrorSecret)
-			if err != nil {
-				log.Fatal("failed to generate mirror ML-DSA-44 key:", err)
-			}
-			s, err := torchwood.NewCosignatureSigner(*mirrorFlag, mirrorKey)
-			if err != nil {
-				log.Fatal("failed to create mirror signer:", err)
-			}
-			results = append(results, outputLine{
-				JSONKey:      "mirror_vkey_mldsa44",
-				PlaintextKey: "Mirror vkey (ML-DSA-44)",
-				Value:        s.Verifier().String(),
-			})
-		}
-
-		return
 	}
 
+	// -mirror can be used standalone or alongside -witness (for legacy v0.12.0
+	// configs where both share a seed file).
 	if *mirrorFlag != "" {
-		log.Fatal("mirror name can only be set when generating a witness key")
+		if *mirrorFlag == *witnessFlag {
+			log.Fatal("mirror name must be different from witness name")
+		}
+		mirrorSecret := make([]byte, mldsa.PrivateKeySize)
+		if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte("sunlight ML-DSA-44 mirror key"),
+			[]byte(*mirrorFlag)), mirrorSecret); err != nil {
+			log.Fatal("failed to derive mirror ML-DSA-44 key:", err)
+		}
+		mirrorKey, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), mirrorSecret)
+		if err != nil {
+			log.Fatal("failed to generate mirror ML-DSA-44 key:", err)
+		}
+		s, err := torchwood.NewCosignatureSigner(*mirrorFlag, mirrorKey)
+		if err != nil {
+			log.Fatal("failed to create mirror signer:", err)
+		}
+		results = append(results, outputLine{
+			JSONKey:      "mirror_vkey_mldsa44",
+			PlaintextKey: "Mirror vkey (ML-DSA-44)",
+			Value:        s.Verifier().String(),
+		})
+		spki, err := x509.MarshalPKIXPublicKey(mirrorKey.Public())
+		if err != nil {
+			log.Fatal("failed to marshal mirror public key:", err)
+		}
+		results = append(results, outputLine{
+			JSONKey:      "mirror_public_key_mldsa44_spki_base64",
+			PlaintextKey: "Mirror public key (ML-DSA-44)",
+			Value:        base64.StdEncoding.EncodeToString(spki),
+		})
+	}
+
+	if *witnessFlag != "" || *mirrorFlag != "" {
+		return
 	}
 
 	ecdsaSecret := make([]byte, 32)
