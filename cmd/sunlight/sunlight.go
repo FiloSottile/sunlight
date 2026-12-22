@@ -33,6 +33,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"flag"
+	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
@@ -156,8 +157,17 @@ type Config struct {
 		Endpoint string
 	}
 
-	// Witness is the configuration for the optional witness server, which uses
-	// the compare-and-swap backend.
+	// Witnesses configures optional witness and mirror servers, backed by the
+	// compare-and-swap backend.
+	Witnesses []WitnessConfig
+
+	// Witness configures a single witness (and optional mirror) in the legacy
+	// v0.12.0 format. Cannot be set together with Witnesses.
+	//
+	// Deprecated: use Witnesses. Translated into a Witnesses entry with one
+	// Ed25519-enabled cosigner and, if MirrorName is set, one mirror cosigner
+	// sharing Secret with MonitoringPrefix + "/mirror/" and the default Path.
+	// Legacy cosigners have no Inception date and bind missing keys on startup.
 	Witness struct {
 		// Name is the cosigner name.
 		Name string
@@ -513,6 +523,152 @@ func mtcIssuerLogs(list *cosigners.List, realm string) []witness.Log {
 	return logs
 }
 
+type WitnessConfig struct {
+	// SubmissionPrefix is the full URL of the c2sp.org/tlog-witness and
+	// c2sp.org/tlog-mirror submission prefix.
+	//
+	// The HTTP server serves the witness at this URL, and if ACME is enabled,
+	// Sunlight obtains a certificate for its host.
+	//
+	// SubmissionPrefix also identifies the witness state and signer view in
+	// the compare-and-swap backend, and cosigner keys are permanently bound to
+	// it on first use. It must never change.
+	SubmissionPrefix string
+
+	// Cosigners are c2sp.org/tlog-witness cosigners that sign checkpoints as
+	// soon as they are verified consistent. Optional; at most one is supported.
+	//
+	// When empty, add-checkpoint returns an empty body (mirror-only mode).
+	Cosigners []CosignerConfig
+
+	// MonitoringPrefix is the full URL of the c2sp.org/tlog-witness monitoring
+	// prefix for Cosigners.
+	//
+	// Sunlight does NOT serve this endpoint; serve it from the S3 bucket or
+	// local directory (e.g., with Skylight).
+	MonitoringPrefix string
+
+	// LogLists are HTTPS URLs or file paths of c2sp.org/tlog-list log lists.
+	//
+	// Pulled on startup, every 15 minutes, and on SIGHUP. Lists can only add
+	// logs, never remove them or change their public keys.
+	LogLists []string
+
+	// MirrorCosigners are c2sp.org/tlog-mirror cosigners that sign checkpoints
+	// after the log's entries are stored. Optional; at most one is supported.
+	MirrorCosigners []MirrorCosignerConfig
+
+	// MirrorLogLists are HTTPS URLs or file paths of c2sp.org/tlog-list log
+	// lists for logs allowed to use mirror endpoints.
+	//
+	// Pulled on startup, every 15 minutes, and on SIGHUP. Lists can only add
+	// logs, never remove them or change their public keys. Logs may appear in
+	// both LogLists and MirrorLogLists if their details match.
+	MirrorLogLists []string
+
+	// MTCCosigners is a local directory for caching the Chrome
+	// Quantum-resistant Root Program MTC cosigners list. Created if it doesn't
+	// exist. Optional.
+	//
+	// When set, the list is fetched hourly and the issuance logs of CAs in
+	// MTCRealm are mirrored, added before LogLists and MirrorLogLists.
+	MTCCosigners string
+
+	// MTCRealm selects which CAs to mirror from the MTC cosigners list:
+	// "PUBLICLY_TRUSTED" or "UNTRUSTED_VALIDATION_ONLY".
+	MTCRealm string
+
+	// S3Region is the AWS region for the S3 bucket.
+	S3Region string
+
+	// S3Bucket is the name of the S3 bucket. The S3Bucket + S3KeyPrefix
+	// combination must be dedicated to this witness instance.
+	//
+	// Only one of S3Bucket or LocalDirectory can be set at the same time.
+	S3Bucket string
+
+	// S3Endpoint is the base URL the AWS SDK will use to connect to S3. Optional.
+	S3Endpoint string
+
+	// S3KeyPrefix is a prefix on all keys written to S3. Optional.
+	//
+	// S3 doesn't have directories, but using a prefix ending in a "/" is
+	// going to be treated like a directory in many tools using S3.
+	S3KeyPrefix string
+
+	// LocalDirectory is the path to a local directory where the witness will
+	// store its public data. It will be created if it doesn't already exist.
+	//
+	// Only one of S3Bucket or LocalDirectory can be set at the same time.
+	LocalDirectory string
+
+	// legacy marks entries translated from the deprecated [Config.Witness].
+	legacy bool
+}
+
+type CosignerConfig struct {
+	// Name is the cosigner name.
+	Name string
+
+	// Secret is the path to a file containing a secret seed from which the
+	// cosigner's private keys are derived. The file contents are used as HKDF
+	// input and mixed with the Name. It must be exactly 32 bytes long.
+	//
+	// To generate a new seed or display the public keys, run:
+	//
+	//   $ sunlight-keygen -f seed.bin -witness <name>
+	//
+	Secret string
+
+	// Inception is the date the cosigner is created ("YYYY-MM-DD").
+	//
+	// Missing key-to-view bindings are only created on this date; on any other
+	// date, Sunlight refuses to start rather than sign against an empty or
+	// mismatched compare-and-swap backend.
+	Inception string
+
+	// Ed25519 enables an Ed25519 key alongside the ML-DSA-44 key. Removing it
+	// retires the Ed25519 key.
+	Ed25519 bool
+}
+
+type MirrorCosignerConfig struct {
+	// Name is the cosigner name. Must differ from every name in Cosigners.
+	Name string
+
+	// Secret is the path to a file containing a secret seed from which the
+	// cosigner's ML-DSA-44 private key is derived. The file contents are
+	// used as HKDF input and mixed with the Name. It must be exactly 32
+	// bytes long.
+	//
+	// To generate a new seed or display the public key, run:
+	//
+	//   $ sunlight-keygen -f seed.bin -mirror <name>
+	//
+	Secret string
+
+	// Inception is the date the cosigner is created ("YYYY-MM-DD").
+	// See [CosignerConfig.Inception].
+	Inception string
+
+	// MonitoringPrefix is the full URL of the c2sp.org/tlog-mirror monitoring
+	// prefix for this cosigner.
+	//
+	// Sunlight does NOT serve this endpoint; serve it from the S3 bucket or
+	// local directory (e.g., with Skylight).
+	MonitoringPrefix string
+
+	// Path is the subdirectory in S3 or LocalDirectory where this cosigner's
+	// checkpoints and mirror.v0.json are stored. Required; must be a single
+	// path element.
+	//
+	// Tiles are always stored under "mirror" so multiple mirror cosigners can
+	// share them. When Path != "mirror", the server for MonitoringPrefix must
+	// serve <MonitoringPrefix>/<origin hash>/tile/... from
+	// mirror/<origin hash>/tile/...
+	Path string
+}
+
 // witnessInfo is used for the homepage and for /witness.v0.json and /mirror.v0.json.
 type witnessInfo struct {
 	Name             string   `json:"name"`
@@ -696,22 +852,28 @@ func main() {
 		defer logsMu.Unlock()
 		logs[shortName] = li
 	}
-	homeWitnessInfo := func() witnessInfo { return witnessInfo{} }
-	homeMirrorInfo := func() witnessInfo { return witnessInfo{} }
+	var homeWitnesses, homeMirrors []func() witnessInfo
 	homeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
+		var witnesses, mirrors []witnessInfo
+		for _, info := range homeWitnesses {
+			witnesses = append(witnesses, info())
+		}
+		for _, info := range homeMirrors {
+			mirrors = append(mirrors, info())
+		}
 		if err := homeTmpl.Execute(w, struct {
-			Title   string
-			Extra   template.HTML
-			Logs    []logInfo
-			Witness witnessInfo
-			Mirror  witnessInfo
+			Title     string
+			Extra     template.HTML
+			Logs      []logInfo
+			Witnesses []witnessInfo
+			Mirrors   []witnessInfo
 		}{
-			Title:   cmp.Or(c.Name, "Sunlight"),
-			Extra:   homeExtra,
-			Logs:    homeLogsInfo(),
-			Witness: homeWitnessInfo(),
-			Mirror:  homeMirrorInfo(),
+			Title:     cmp.Or(c.Name, "Sunlight"),
+			Extra:     homeExtra,
+			Logs:      homeLogsInfo(),
+			Witnesses: witnesses,
+			Mirrors:   mirrors,
 		}); err != nil {
 			logger.Error("failed to execute homepage template", "err", err)
 		}
@@ -1019,24 +1181,57 @@ func main() {
 	}
 
 	if c.Witness.Name != "" {
+		if len(c.Witnesses) > 0 {
+			fatalError(logger, "the deprecated Witness can't be set together with Witnesses")
+		}
+		logger.Warn("the Witness configuration is deprecated, use Witnesses")
+		c.Witnesses = []WitnessConfig{legacyWitnessConfig(c)}
+	}
+
+	witnessSigner := signer.NewSoftware(db)
+	witnessHosts := make(map[string]bool)
+	for _, wc := range c.Witnesses {
+		wc.SubmissionPrefix = strings.TrimSuffix(wc.SubmissionPrefix, "/")
+		prefix, err := url.Parse(wc.SubmissionPrefix)
+		if err != nil {
+			fatalError(logger, "failed to parse witness SubmissionPrefix", "err", err)
+		}
+		if prefix.Scheme != "https" {
+			fatalError(logger, "witness SubmissionPrefix must be an https URL",
+				"prefix", wc.SubmissionPrefix)
+		}
+		if prefix.Host == "" {
+			fatalError(logger, "witness SubmissionPrefix must have a host",
+				"prefix", wc.SubmissionPrefix)
+		}
 		logger := slog.New(stdlog.Handler.WithAttrs([]slog.Attr{
-			slog.String("witness", c.Witness.Name),
+			slog.String("witness", prefix.Host+prefix.Path),
 		}))
-		if c.Witness.LocalDirectory == "" && c.Witness.S3Bucket == "" {
-			fatalError(logger, "witness name is set but neither LocalDirectory nor S3Bucket are set")
+
+		if len(wc.Cosigners) > 1 || len(wc.MirrorCosigners) > 1 {
+			fatalError(logger, "only one of Cosigners and one of MirrorCosigners are supported")
+		}
+		if len(wc.Cosigners) == 0 && len(wc.MirrorCosigners) == 0 {
+			fatalError(logger, "neither Cosigners nor MirrorCosigners are set, one must be used")
+		}
+		if len(wc.MirrorCosigners) == 0 && len(wc.MirrorLogLists) > 0 {
+			fatalError(logger, "mirror log lists configured without MirrorCosigners")
+		}
+		if len(wc.MirrorCosigners) == 0 && wc.MTCCosigners != "" {
+			fatalError(logger, "MTC cosigners list configured without MirrorCosigners")
 		}
 
 		var b ctlog.Backend
 		switch {
-		case c.Witness.S3Bucket != "" && c.Witness.LocalDirectory != "":
+		case wc.S3Bucket != "" && wc.LocalDirectory != "":
 			fatalError(logger, "only one of S3Bucket or LocalDirectory can be set at the same time")
-		case c.Witness.S3Bucket != "":
-			b, err = ctlog.NewS3Backend(ctx, c.Witness.S3Region, c.Witness.S3Bucket, c.Witness.S3Endpoint, c.Witness.S3KeyPrefix, logger)
+		case wc.S3Bucket != "":
+			b, err = ctlog.NewS3Backend(ctx, wc.S3Region, wc.S3Bucket, wc.S3Endpoint, wc.S3KeyPrefix, logger)
 			if err != nil {
 				fatalError(logger, "failed to create backend", "err", err)
 			}
-		case c.Witness.LocalDirectory != "":
-			b, err = ctlog.NewLocalBackend(ctx, c.Witness.LocalDirectory, logger)
+		case wc.LocalDirectory != "":
+			b, err = ctlog.NewLocalBackend(ctx, wc.LocalDirectory, logger)
 			if err != nil {
 				fatalError(logger, "failed to create backend", "err", err)
 			}
@@ -1044,114 +1239,96 @@ func main() {
 			fatalError(logger, "neither S3Bucket nor LocalDirectory are set, one must be used")
 		}
 
-		if c.Witness.SubmissionPrefix == "" {
-			c.Witness.SubmissionPrefix = "https://" + c.Witness.Name
-		}
-		c.Witness.SubmissionPrefix = strings.TrimSuffix(c.Witness.SubmissionPrefix, "/")
-		prefix, err := url.Parse(c.Witness.SubmissionPrefix)
-		if err != nil {
-			fatalError(logger, "failed to parse SubmissionPrefix", "err", err)
-		}
-		if prefix.Scheme != "https" {
-			fatalError(logger, "SubmissionPrefix must be an https URL",
-				"prefix", c.Witness.SubmissionPrefix)
-		}
-		if prefix.Host == "" {
-			fatalError(logger, "SubmissionPrefix must have a host",
-				"prefix", c.Witness.SubmissionPrefix)
-		}
-		seed, err := os.ReadFile(c.Witness.Secret)
-		if err != nil {
-			fatalError(logger, "failed to load witness seed", "err", err)
-		}
-		if len(seed) != 32 {
-			fatalError(logger, "witness seed file must be exactly 32 bytes")
-		}
-
-		ed25519Secret := make([]byte, ed25519.SeedSize)
-		if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte("sunlight Ed25519 witness key"),
-			[]byte(c.Witness.Name)), ed25519Secret); err != nil {
-			fatalError(logger, "failed to derive Ed25519 key", "err", err)
-		}
-		wk := ed25519.NewKeyFromSeed(ed25519Secret)
-
-		mldsaSecret := make([]byte, mldsa.PrivateKeySize)
-		if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte("sunlight ML-DSA-44 witness key"),
-			[]byte(c.Witness.Name)), mldsaSecret); err != nil {
-			fatalError(logger, "failed to derive ML-DSA-44 key", "err", err)
-		}
-		mk, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), mldsaSecret)
-		if err != nil {
-			fatalError(logger, "failed to generate ML-DSA-44 key", "err", err)
-		}
-
-		if c.Witness.MirrorName == "" && len(c.Witness.MirrorLogLists) > 0 {
-			fatalError(logger, "mirror log lists configured without mirror name")
-		}
-		var mirrorKey *mldsa.PrivateKey
-		if c.Witness.MirrorName != "" {
-			if c.Witness.MirrorName == c.Witness.Name {
-				fatalError(logger, "mirror name must be different from witness name")
-			}
-			mirrorSecret := make([]byte, mldsa.PrivateKeySize)
-			if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte("sunlight ML-DSA-44 mirror key"),
-				[]byte(c.Witness.MirrorName)), mirrorSecret); err != nil {
-				fatalError(logger, "failed to derive mirror ML-DSA-44 key", "err", err)
-			}
-			mirrorKey, err = mldsa.NewPrivateKey(mldsa.MLDSA44(), mirrorSecret)
-			if err != nil {
-				fatalError(logger, "failed to generate mirror ML-DSA-44 key", "err", err)
-			}
-		}
-
-		// Key both the signer view and the witness state by the submission prefix.
-		sgn := signer.NewSoftware(db)
-		view, err := sgn.View(c.Witness.SubmissionPrefix)
+		// Key both the signer view and the witness state by SubmissionPrefix.
+		view, err := witnessSigner.View(wc.SubmissionPrefix)
 		if err != nil {
 			fatalError(logger, "failed to open witness view", "err", err)
 		}
-		newKey := func(name string, key crypto.Signer) signer.Key {
+		config := &witness.Config{
+			ID:      wc.SubmissionPrefix,
+			View:    view,
+			Backend: b,
+			Lock:    db,
+			Log:     logger,
+		}
+
+		// newKey loads a cosigner key in view, creating its binding row only
+		// on the cosigner's Inception date (or for legacy Witness configs).
+		newKey := func(name, inception string, key crypto.Signer) signer.Key {
 			cs, err := torchwood.NewCosignatureSigner(name, key)
 			if err != nil {
 				fatalError(logger, "failed to create cosigner", "name", name, "err", err)
 			}
-			k, err := sgn.Key(ctx, view, cs, false)
-			if err != nil {
+			today := time.Now().Format(time.DateOnly)
+			k, err := witnessSigner.Key(ctx, view, cs, wc.legacy || today == inception)
+			if errors.Is(err, signer.ErrKeyNotFound) {
+				fatalError(logger, "cosigner key not found, but today is not the Inception date",
+					"name", name, "today", today, "inception", inception)
+			} else if err != nil {
 				fatalError(logger, "failed to load cosigner key", "name", name, "err", err)
 			}
 			return k
 		}
-		wc := &witness.Config{
-			ID:          c.Witness.SubmissionPrefix,
-			View:        view,
-			WitnessKeys: []signer.Key{newKey(c.Witness.Name, wk), newKey(c.Witness.Name, mk)},
-			Backend:     b,
-			Lock:        db,
-			Log:         logger,
+
+		for _, cc := range wc.Cosigners {
+			seed, err := readSeed(cc.Secret)
+			if err != nil {
+				fatalError(logger, "failed to load witness seed", "name", cc.Name, "err", err)
+			}
+			wk, err := deriveEd25519Key(seed, "sunlight Ed25519 witness key", cc.Name)
+			if err != nil {
+				fatalError(logger, "failed to derive Ed25519 key", "name", cc.Name, "err", err)
+			}
+			// Sunlight <= v0.12.0 keyed witness state by the cosigner's Ed25519
+			// public key, so always derive it to migrate legacy state before
+			// creating key bindings—even if Ed25519 signing is disabled.
+			if err := witness.MigrateLegacy(ctx, config, witnessSigner, wk.Public().(ed25519.PublicKey)); err != nil {
+				fatalError(logger, "failed to migrate the witness state", "name", cc.Name, "err", err)
+			}
+			if cc.Ed25519 {
+				config.WitnessKeys = append(config.WitnessKeys, newKey(cc.Name, cc.Inception, wk))
+			}
+			mk, err := deriveMLDSA44Key(seed, "sunlight ML-DSA-44 witness key", cc.Name)
+			if err != nil {
+				fatalError(logger, "failed to derive ML-DSA-44 key", "name", cc.Name, "err", err)
+			}
+			config.WitnessKeys = append(config.WitnessKeys, newKey(cc.Name, cc.Inception, mk))
 		}
-		if mirrorKey != nil {
-			wc.MirrorKey = newKey(c.Witness.MirrorName, mirrorKey)
-			wc.MirrorPath = "mirror"
+
+		for _, mc := range wc.MirrorCosigners {
+			seed, err := readSeed(mc.Secret)
+			if err != nil {
+				fatalError(logger, "failed to load mirror seed", "name", mc.Name, "err", err)
+			}
+			mirrorKey, err := deriveMLDSA44Key(seed, "sunlight ML-DSA-44 mirror key", mc.Name)
+			if err != nil {
+				fatalError(logger, "failed to derive mirror ML-DSA-44 key", "name", mc.Name, "err", err)
+			}
+			config.MirrorKey = newKey(mc.Name, mc.Inception, mirrorKey)
+			if mc.Path == "" || strings.Contains(mc.Path, "/") || mc.Path == "." || mc.Path == ".." {
+				fatalError(logger, "mirror cosigner Path must be a single path element",
+					"name", mc.Name, "path", mc.Path)
+			}
+			config.MirrorPath = mc.Path
 		}
-		w, err := witness.NewWitness(ctx, wc)
+
+		w, err := witness.NewWitness(ctx, config)
 		if err != nil {
 			fatalError(logger, "failed to create witness", "err", err)
 		}
 
-		witnessMetrics := prometheus.WrapRegistererWithPrefix("witness_", sunlightMetrics)
+		witnessMetrics := prometheus.WrapRegistererWithPrefix("witness_",
+			prometheus.WrapRegistererWith(prometheus.Labels{"witness": prefix.Host + prefix.Path}, sunlightMetrics))
 		witnessMetrics.MustRegister(w.Metrics()...)
 
 		var mtcCosigners *cosigners.Fetcher
 		mtcCosignersChanged := make(chan struct{}, 1)
-		if c.Witness.MTCCosigners != "" {
-			if c.Witness.MirrorName == "" {
-				fatalError(logger, "MTC cosigners list configured without mirror name")
-			}
-			if c.Witness.MTCRealm != cosigners.PubliclyTrusted && c.Witness.MTCRealm != cosigners.UntrustedValidationOnly {
+		if wc.MTCCosigners != "" {
+			if wc.MTCRealm != cosigners.PubliclyTrusted && wc.MTCRealm != cosigners.UntrustedValidationOnly {
 				fatalError(logger, "MTC realm must be PUBLICLY_TRUSTED or UNTRUSTED_VALIDATION_ONLY",
-					"realm", c.Witness.MTCRealm)
+					"realm", wc.MTCRealm)
 			}
-			mtcCosigners, err = cosigners.Open(cosigners.Config{Dir: c.Witness.MTCCosigners, Logger: logger})
+			mtcCosigners, err = cosigners.Open(cosigners.Config{Dir: wc.MTCCosigners, Logger: logger})
 			if err != nil {
 				fatalError(logger, "failed to open the MTC cosigners list", "err", err)
 			}
@@ -1175,17 +1352,17 @@ func main() {
 				// MTC logs are added first, so that a log that is also in a
 				// log list starts at its minimum index.
 				if mtcCosigners != nil && mtcCosigners.List() != nil {
-					logs := mtcIssuerLogs(mtcCosigners.List(), c.Witness.MTCRealm)
+					logs := mtcIssuerLogs(mtcCosigners.List(), wc.MTCRealm)
 					if err := w.AddLogs(ctx, mtcCosignersURL, logs); err != nil {
 						logger.Error("failed to add MTC logs", "err", err)
 					}
 				}
-				for _, url := range c.Witness.LogLists {
+				for _, url := range wc.LogLists {
 					if err := w.PullLogList(ctx, url, false); err != nil {
 						logger.Error("failed to pull log list", "list", url, "err", err)
 					}
 				}
-				for _, url := range c.Witness.MirrorLogLists {
+				for _, url := range wc.MirrorLogLists {
 					if err := w.PullLogList(ctx, url, true); err != nil {
 						logger.Error("failed to pull mirror log list", "list", url, "err", err)
 					}
@@ -1203,105 +1380,86 @@ func main() {
 
 		mux.Handle(prefix.Host+prefix.Path+"/", http.StripPrefix(prefix.Path, w.Handler()))
 		mux.Handle(prefix.Host+prefix.Path+"/{$}", homeHandler)
-		mux.Handle(prefix.Host+"/health", healthHandler)
-		mux.Handle(prefix.Host+"/metrics", metricsHandler)
+		if !witnessHosts[prefix.Host] {
+			witnessHosts[prefix.Host] = true
+			mux.Handle(prefix.Host+"/health", healthHandler)
+			mux.Handle(prefix.Host+"/metrics", metricsHandler)
+		}
 
 		acmeHosts = append(acmeHosts, prefix.Host)
 
-		if c.Witness.MonitoringPrefix == "" {
-			fatalError(logger, "missing witness MonitoringPrefix")
-		}
-		c.Witness.MonitoringPrefix = strings.TrimSuffix(c.Witness.MonitoringPrefix, "/")
-
 		info, _ := debug.ReadBuildInfo()
-		wi := witnessInfo{
-			Name:             c.Witness.Name,
-			SubmissionPrefix: c.Witness.SubmissionPrefix + "/",
-			MonitoringPrefix: c.Witness.MonitoringPrefix + "/",
-			VerifierKeys:     []string{wc.WitnessKeys[0].Verifier().String(), wc.WitnessKeys[1].Verifier().String()},
-			LogLists:         c.Witness.LogLists,
-		}
-		if id, ok := strings.CutPrefix(c.Witness.Name, "oid/1.3.6.1.4.1."); ok {
-			wi.CosignerID = id
-		}
-		wi.Software.Name = info.Main.Path
-		wi.Software.Version = info.Main.Version
-		homeWitnessInfo = func() witnessInfo {
-			i := wi
-			i.Logs, _ = w.Logs()
-			return i
-		}
-		mux.HandleFunc(prefix.Host+prefix.Path+"/witness.v0.json", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			e := json.NewEncoder(w)
-			e.SetIndent("", "    ")
-			e.Encode(wi)
-		})
-		if j, err := b.Fetch(ctx, "witness.v0.json"); err == nil {
-			var got witnessInfo
-			if err := json.Unmarshal(j, &got); err != nil {
-				fatalError(logger, "failed to parse stored witness.v0.json", "err", err)
+		for _, cc := range wc.Cosigners {
+			if wc.MonitoringPrefix == "" {
+				fatalError(logger, "missing witness MonitoringPrefix")
 			}
-			if got.Name != c.Witness.Name {
-				fatalError(logger, "stored witness.v0.json has mismatching name",
-					"want", c.Witness.Name, "got", got.Name)
+			wi := witnessInfo{
+				Name:             cc.Name,
+				SubmissionPrefix: wc.SubmissionPrefix + "/",
+				MonitoringPrefix: strings.TrimSuffix(wc.MonitoringPrefix, "/") + "/",
+				LogLists:         wc.LogLists,
+			}
+			for _, k := range config.WitnessKeys {
+				wi.VerifierKeys = append(wi.VerifierKeys, k.Verifier().String())
+			}
+			if id, ok := strings.CutPrefix(cc.Name, "oid/1.3.6.1.4.1."); ok {
+				wi.CosignerID = id
+			}
+			wi.Software.Name = info.Main.Path
+			wi.Software.Version = info.Main.Version
+			homeWitnesses = append(homeWitnesses, func() witnessInfo {
+				i := wi
+				i.Logs, _ = w.Logs()
+				return i
+			})
+			mux.HandleFunc(prefix.Host+prefix.Path+"/witness.v0.json", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				e := json.NewEncoder(w)
+				e.SetIndent("", "    ")
+				e.Encode(wi)
+			})
+			if err := uploadWitnessInfo(ctx, b, "witness.v0.json", wi); err != nil {
+				fatalError(logger, "failed to upload witness.v0.json", "err", err)
 			}
 		}
-		j, err := json.MarshalIndent(wi, "", "    ")
-		if err != nil {
-			fatalError(logger, "failed to marshal witness.v0.json", "err", err)
-		}
-		if err := b.Upload(ctx, "witness.v0.json", j, optsJSON); err != nil {
-			fatalError(logger, "failed to upload witness.v0.json", "err", err)
-		}
-		if c.Witness.MirrorName != "" {
-			pkix, err := x509.MarshalPKIXPublicKey(mirrorKey.Public())
+		for _, mc := range wc.MirrorCosigners {
+			if mc.MonitoringPrefix == "" {
+				fatalError(logger, "missing mirror cosigner MonitoringPrefix", "name", mc.Name)
+			}
+			pkix, err := x509.MarshalPKIXPublicKey(config.MirrorKey.Verifier().PublicKey())
 			if err != nil {
 				fatalError(logger, "failed to marshal mirror public key", "err", err)
 			}
 			mi := witnessInfo{
-				Name:             c.Witness.MirrorName,
-				SubmissionPrefix: c.Witness.SubmissionPrefix + "/",
-				MonitoringPrefix: c.Witness.MonitoringPrefix + "/mirror/",
-				VerifierKeys:     []string{wc.MirrorKey.Verifier().String()},
-				LogLists:         c.Witness.MirrorLogLists,
+				Name:             mc.Name,
+				SubmissionPrefix: wc.SubmissionPrefix + "/",
+				MonitoringPrefix: strings.TrimSuffix(mc.MonitoringPrefix, "/") + "/",
+				VerifierKeys:     []string{config.MirrorKey.Verifier().String()},
+				LogLists:         wc.MirrorLogLists,
 				PublicKeyDER:     pkix,
 				PublicKeyBase64:  base64.StdEncoding.EncodeToString(pkix),
 			}
 			if mtcCosigners != nil {
 				mi.LogLists = slices.Concat([]string{mtcCosignersURL}, mi.LogLists)
 			}
-			if id, ok := strings.CutPrefix(c.Witness.MirrorName, "oid/1.3.6.1.4.1."); ok {
+			if id, ok := strings.CutPrefix(mc.Name, "oid/1.3.6.1.4.1."); ok {
 				mi.CosignerID = id
 			}
 			mi.Software.Name = info.Main.Path
 			mi.Software.Version = info.Main.Version
-			homeMirrorInfo = func() witnessInfo {
+			homeMirrors = append(homeMirrors, func() witnessInfo {
 				i := mi
 				_, i.Logs = w.Logs()
 				return i
-			}
-			mux.HandleFunc(prefix.Host+prefix.Path+"/mirror/mirror.v0.json", func(w http.ResponseWriter, r *http.Request) {
+			})
+			infoPath := config.MirrorPath + "/mirror.v0.json"
+			mux.HandleFunc(prefix.Host+prefix.Path+"/"+infoPath, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				e := json.NewEncoder(w)
 				e.SetIndent("", "    ")
 				e.Encode(mi)
 			})
-			if j, err := b.Fetch(ctx, "mirror/mirror.v0.json"); err == nil {
-				var got witnessInfo
-				if err := json.Unmarshal(j, &got); err != nil {
-					fatalError(logger, "failed to parse stored mirror.v0.json", "err", err)
-				}
-				if got.Name != c.Witness.MirrorName {
-					fatalError(logger, "stored mirror.v0.json has mismatching name",
-						"want", c.Witness.MirrorName, "got", got.Name)
-				}
-			}
-			j, err := json.MarshalIndent(mi, "", "    ")
-			if err != nil {
-				fatalError(logger, "failed to marshal mirror.v0.json", "err", err)
-			}
-			if err := b.Upload(ctx, "mirror/mirror.v0.json", j, optsJSON); err != nil {
+			if err := uploadWitnessInfo(ctx, b, infoPath, mi); err != nil {
 				fatalError(logger, "failed to upload mirror.v0.json", "err", err)
 			}
 		}
@@ -1476,6 +1634,88 @@ func fetchCheckpoint(ctx context.Context, logger *slog.Logger, prefix string) []
 		fatalError(logger, "failed to read checkpoint body", "err", err)
 	}
 	return b
+}
+
+// legacyWitnessConfig translates the deprecated [Config.Witness] into a
+// WitnessConfig.
+func legacyWitnessConfig(c *Config) WitnessConfig {
+	wc := WitnessConfig{
+		SubmissionPrefix: cmp.Or(c.Witness.SubmissionPrefix, "https://"+c.Witness.Name),
+		MonitoringPrefix: c.Witness.MonitoringPrefix,
+		Cosigners: []CosignerConfig{{
+			Name:    c.Witness.Name,
+			Secret:  c.Witness.Secret,
+			Ed25519: true,
+		}},
+		LogLists:       c.Witness.LogLists,
+		MirrorLogLists: c.Witness.MirrorLogLists,
+		MTCCosigners:   c.Witness.MTCCosigners,
+		MTCRealm:       c.Witness.MTCRealm,
+		S3Region:       c.Witness.S3Region,
+		S3Bucket:       c.Witness.S3Bucket,
+		S3Endpoint:     c.Witness.S3Endpoint,
+		S3KeyPrefix:    c.Witness.S3KeyPrefix,
+		LocalDirectory: c.Witness.LocalDirectory,
+		legacy:         true,
+	}
+	if c.Witness.MirrorName != "" {
+		wc.MirrorCosigners = []MirrorCosignerConfig{{
+			Name:             c.Witness.MirrorName,
+			Secret:           c.Witness.Secret,
+			MonitoringPrefix: strings.TrimSuffix(c.Witness.MonitoringPrefix, "/") + "/mirror/",
+			Path:             "mirror",
+		}}
+	}
+	return wc
+}
+
+// readSeed loads a 32-byte cosigner secret seed from path.
+func readSeed(path string) ([]byte, error) {
+	seed, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(seed) != 32 {
+		return nil, errors.New("seed file must be exactly 32 bytes")
+	}
+	return seed, nil
+}
+
+// deriveEd25519Key derives a cosigner's Ed25519 key from seed using HKDF.
+func deriveEd25519Key(seed []byte, label, name string) (ed25519.PrivateKey, error) {
+	secret := make([]byte, ed25519.SeedSize)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte(label), []byte(name)), secret); err != nil {
+		return nil, err
+	}
+	return ed25519.NewKeyFromSeed(secret), nil
+}
+
+// deriveMLDSA44Key derives a cosigner's ML-DSA-44 key from seed using HKDF.
+func deriveMLDSA44Key(seed []byte, label, name string) (*mldsa.PrivateKey, error) {
+	secret := make([]byte, mldsa.PrivateKeySize)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, seed, []byte(label), []byte(name)), secret); err != nil {
+		return nil, err
+	}
+	return mldsa.NewPrivateKey(mldsa.MLDSA44(), secret)
+}
+
+// uploadWitnessInfo uploads witness.v0.json or mirror.v0.json, failing if an
+// existing file has a different cosigner name.
+func uploadWitnessInfo(ctx context.Context, b ctlog.Backend, key string, info witnessInfo) error {
+	if j, err := b.Fetch(ctx, key); err == nil {
+		var got witnessInfo
+		if err := json.Unmarshal(j, &got); err != nil {
+			return fmt.Errorf("failed to parse stored file: %w", err)
+		}
+		if got.Name != info.Name {
+			return fmt.Errorf("stored file has mismatching name %q, want %q", got.Name, info.Name)
+		}
+	}
+	j, err := json.MarshalIndent(info, "", "    ")
+	if err != nil {
+		return err
+	}
+	return b.Upload(ctx, key, j, optsJSON)
 }
 
 func fatalError(logger *slog.Logger, msg string, args ...any) {

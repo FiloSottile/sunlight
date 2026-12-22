@@ -52,8 +52,8 @@
 
     <p>
       This is a <a href="https://sunlight.dev">Sunlight</a> Certificate Transparency log instance
-      {{- if .Witness.Name }} and a <a href="https://c2sp.org/tlog-witness">witness</a>{{ end }}
-      {{- if .Mirror.Name }} and a <a href="https://c2sp.org/tlog-mirror">mirror</a>{{ end }}.
+      {{- if .Witnesses }} and a <a href="https://c2sp.org/tlog-witness">witness</a>{{ end }}
+      {{- if .Mirrors }} and a <a href="https://c2sp.org/tlog-mirror">mirror</a>{{ end }}.
     
     <p>
       <a href="metrics">Metrics</a> are available.
@@ -97,27 +97,27 @@
 
     {{ end }}
 
-    {{ if .Witness.Name }}
+    {{ range $witness := .Witnesses }}
     <hr>
 
     <p>
       The following witness is active.
 
-    <h2>{{ .Witness.Name }}</h2>
+    <h2>{{ $witness.Name }}</h2>
 
     <p>
-      Submission prefix: <code>{{ .Witness.SubmissionPrefix }}</code><br>
-      Monitoring prefix: <code>{{ .Witness.MonitoringPrefix }}</code><br>
-      Links: <a href="{{ .Witness.SubmissionPrefix }}witness.v0.json">json</a><br>
+      Submission prefix: <code>{{ $witness.SubmissionPrefix }}</code><br>
+      Monitoring prefix: <code>{{ $witness.MonitoringPrefix }}</code><br>
+      Links: <a href="{{ $witness.SubmissionPrefix }}witness.v0.json">json</a><br>
       Verifier keys:
 
-    <pre><code>{{ range .Witness.VerifierKeys }}{{ . }}
+    <pre><code>{{ range $witness.VerifierKeys }}{{ . }}
 {{ end }}</code></pre>
 
     <p>
       Log list sources:
       <ul>
-        {{ range .Witness.LogLists }}
+        {{ range $witness.LogLists }}
         <li><a href="{{ . }}">{{ . }}</a></li>
         {{ end }}
       </ul>
@@ -125,36 +125,36 @@
     <p>
       Witnessed logs:
       <ul>
-        {{ range .Witness.Logs }}
-        <li><a href="{{ $.Witness.MonitoringPrefix }}{{ originhash . }}/checkpoint">
+        {{ range $witness.Logs }}
+        <li><a href="{{ $witness.MonitoringPrefix }}{{ originhash . }}/checkpoint">
           <code>{{ . }}</code>
         </a></li>
         {{ end }}
       </ul>
     {{ end }}
 
-    {{ if .Mirror.Name }}
+    {{ range $mirror := .Mirrors }}
     <hr>
 
     <p>
       The following mirror is active.
     
-    <h2>{{ .Mirror.Name }}</h2>
+    <h2>{{ $mirror.Name }}</h2>
 
     <p>
-      Submission prefix: <code>{{ .Mirror.SubmissionPrefix }}</code><br>
-      Monitoring prefix: <code>{{ .Mirror.MonitoringPrefix }}</code><br>
-      Links: <a href="data:application/octet-stream;base64,{{ .Mirror.PublicKeyBase64 }}"
+      Submission prefix: <code>{{ $mirror.SubmissionPrefix }}</code><br>
+      Monitoring prefix: <code>{{ $mirror.MonitoringPrefix }}</code><br>
+      Links: <a href="data:application/octet-stream;base64,{{ $mirror.PublicKeyBase64 }}"
         download="mirror.der">key</a>
-        <a href="{{ .Mirror.SubmissionPrefix }}mirror.v0.json">json</a><br>
+        <a href="{{ $mirror.MonitoringPrefix }}mirror.v0.json">json</a><br>
       Verifier key:
 
-    <pre><code>{{ index .Mirror.VerifierKeys 0 }}</code></pre>
+    <pre><code>{{ index $mirror.VerifierKeys 0 }}</code></pre>
 
     <p>
       Log list sources:
       <ul>
-        {{ range .Mirror.LogLists }}
+        {{ range $mirror.LogLists }}
         <li><a href="{{ . }}">{{ . }}</a></li>
         {{ end }}
       </ul>
@@ -162,8 +162,8 @@
     <p>
       Mirrored logs:
       <ul>
-        {{ range .Mirror.Logs }}
-        <li><a href="{{ $.Mirror.MonitoringPrefix }}{{ originhash . }}/checkpoint">
+        {{ range $mirror.Logs }}
+        <li><a href="{{ $mirror.MonitoringPrefix }}{{ originhash . }}/checkpoint">
           <code>{{ . }}</code>
         </a></li>
         {{ end }}
