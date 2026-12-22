@@ -204,9 +204,14 @@ func (t *TAT) Reserve(interval time.Duration, burst int, maxWait time.Duration) 
 const rateLimitInterval = 1 * time.Second / 75
 const rateLimitBurst = 10
 
-// anonymousClientLimit is the rate-limit for clients that don't specify an
-// email address in their User-Agent.
+// anonymousClientLimit rate-limits CT log clients that don't include an email
+// address in their User-Agent.
 var anonymousClientLimit TAT
+
+// anonymousMirrorClientLimit is like anonymousClientLimit, for witness and
+// mirror endpoints. Keeping it separate prevents noisy anonymous CT log
+// scrapers from starving mirror clients.
+var anonymousMirrorClientLimit TAT
 
 // legacyCertstreamPartialLimit is the rate-limit for partial tile fetches by
 // older versions of Certstream Server Go.
@@ -234,12 +239,12 @@ var legacyCertstreamPartialLimit TAT
 // following five logs on this host.
 const legacyCertstreamMaxWait = 25 * time.Second
 
-func newRateLimitHandler(ctx context.Context, handler http.Handler) http.Handler {
+func newRateLimitHandler(ctx context.Context, anonymousLimit *TAT, handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if clientFromContext(r.Context()) == "anonymous" {
 			msg := "Please add an email address to your User-Agent."
 			w.Header().Add("Skylight-Rate-Limited", msg)
-			allow, retryAfter := anonymousClientLimit.Allow(rateLimitInterval, rateLimitBurst)
+			allow, retryAfter := anonymousLimit.Allow(rateLimitInterval, rateLimitBurst)
 			if !allow {
 				w.Header().Set("Retry-After", retryAfter.Format(time.RFC1123))
 				// The content headers set optimistically before dispatch don't
@@ -739,7 +744,7 @@ func main() {
 
 		// Then, apply the rate limit handler. Keep an unrestricted handler for
 		// small browser-friendly endpoints like checkpoint and JSON metadata.
-		rateLimitedHandler := newRateLimitHandler(ctx, handler)
+		rateLimitedHandler := newRateLimitHandler(ctx, &anonymousClientLimit, handler)
 		unlimitedHandler := handler
 
 		// Next, the request counter. It needs to go before the mux as it uses
@@ -814,7 +819,8 @@ func main() {
 			promhttp.WithLabelFromCtx("reused", reused.LabelFromContext),
 			promhttp.WithLabelFromCtx("client", clientFromContext),
 			promhttp.WithLabelFromCtx("family", familyFromContext))
-		rateLimitedHandler := promhttp.InstrumentHandlerCounter(reqCount, newRateLimitHandler(ctx, handler),
+		rateLimitedHandler := promhttp.InstrumentHandlerCounter(reqCount,
+			newRateLimitHandler(ctx, &anonymousMirrorClientLimit, handler),
 			promhttp.WithLabelFromCtx("log", originFromContext),
 			promhttp.WithLabelFromCtx("kind", kindFromContext),
 			promhttp.WithLabelFromCtx("reused", reused.LabelFromContext),

@@ -35,7 +35,8 @@ import (
 // keep them. The webtest scripts can't cover the 429 path, because triggering
 // the rate limit over HTTP would be timing-dependent.
 func TestRateLimitErrorHeaders(t *testing.T) {
-	h := newRateLimitHandler(context.Background(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var limit TAT
+	h := newRateLimitHandler(context.Background(), &limit, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("fake tile"))
 	}))
 	var allowed, limited int
@@ -75,6 +76,34 @@ func TestRateLimitErrorHeaders(t *testing.T) {
 	}
 }
 
+// TestRateLimitSeparate checks that exhausting one anonymous rate limit doesn't
+// affect another.
+func TestRateLimitSeparate(t *testing.T) {
+	fake := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("fake tile"))
+	})
+	var logLimit, mirrorLimit TAT
+	logs := newRateLimitHandler(context.Background(), &logLimit, fake)
+	mirrors := newRateLimitHandler(context.Background(), &mirrorLimit, fake)
+	serve := func(h http.Handler) int {
+		req := httptest.NewRequest("GET", "/tile/0/000", nil)
+		req = req.WithContext(context.WithValue(req.Context(), clientContextKey{}, "anonymous"))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	var limited bool
+	for range 2 * rateLimitBurst {
+		limited = limited || serve(logs) == http.StatusTooManyRequests
+	}
+	if !limited {
+		t.Fatal("the anonymous clients of the logs were not rate limited")
+	}
+	if code := serve(mirrors); code != http.StatusOK {
+		t.Errorf("request to a mirror got %d, want 200", code)
+	}
+}
+
 // TestLegacyCertstreamHold checks that partial tile requests from legacy
 // Certstream clients are never rejected, but are held once past the burst,
 // and that shutdown releases held requests.
@@ -82,7 +111,7 @@ func TestLegacyCertstreamHold(t *testing.T) {
 	legacyCertstreamPartialLimit = TAT{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h := newRateLimitHandler(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := newRateLimitHandler(ctx, new(TAT), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("fake tile"))
 	}))
 	serve := func() time.Duration {
