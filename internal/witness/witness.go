@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"filippo.io/sunlight/internal/ctlog"
+	"filippo.io/sunlight/internal/signer"
 	"filippo.io/sunlight/internal/xaes256gcm"
 	"filippo.io/torchwood"
 	"github.com/prometheus/client_golang/prometheus"
@@ -38,83 +39,53 @@ import (
 )
 
 type Config struct {
-	Name       string
-	KeyEd25519 ed25519.PrivateKey
-	KeyMLDSA44 *mldsa.PrivateKey
+	// ID identifies this witness in Lock, so multiple witnesses can share a
+	// LockBackend without colliding. It must never change, and should match
+	// the submission prefix (and View's ID).
+	ID string
 
-	MirrorName string
-	KeyMirror  *mldsa.PrivateKey
+	// View is the signer view used to verify consistency and advance log heads.
+	// All WitnessKeys and MirrorKey must belong to it.
+	View signer.View
+
+	// WitnessKeys sign checkpoints in add-checkpoint as soon as View accepts
+	// them. If empty, this is a mirror-only witness: add-checkpoint still
+	// updates View and returns an empty 200 OK body, and no witness checkpoint
+	// is published.
+	WitnessKeys []signer.Key
+
+	// MirrorKey signs checkpoints in add-entries once the log's entries are
+	// stored in Backend. If nil, c2sp.org/tlog-mirror endpoints are disabled.
+	MirrorKey signer.Key
 
 	Backend ctlog.Backend
 	Lock    ctlog.LockBackend
 	Log     *slog.Logger
 }
 
-// backendKeyForCheckpoint computes the LockBackend key for the given log origin.
-//
-// It is domain separated from all uses of LockBackend by the ctlog package, and
-// by other Witness instances.
-func backendKeyForCheckpoint(config *Config, origin string) [sha256.Size]byte {
+// lockKey derives a LockBackend key for witness state, separate from ctlog,
+// signer, and other witnesses sharing the same LockBackend.
+func lockKey(config *Config, label, item string) [sha256.Size]byte {
 	h := sha256.New()
-
-	// Domain separation from [ctlog.logIDFromKey] and other uses of LockBackend.
+	// Domain separation from [ctlog.logIDFromKey].
 	h.Write(asn1.NullBytes)
-	h.Write([]byte("witness log\n"))
-
-	// Let multiple witnesses share the same LockBackend without affecting each
-	// other's state. This is the opposite of what we want for logs we operate,
-	// where we are in charge of preventing split-views, but witnesses have each
-	// their own view of the state of each log they witness.
-	//
-	// Use the key instead of the name to prevent multiple witnesses from being
-	// erroneously configured with the same key. Using just the Ed25519 public
-	// key is sufficient to avoid collisions even if Ed25519 was broken, and
-	// avoids a migration.
-	h.Write(config.KeyEd25519.Public().(ed25519.PublicKey))
-
-	h.Write([]byte(origin))
-	return [32]byte(h.Sum(nil))
+	h.Write([]byte(label))
+	binary.Write(h, binary.BigEndian, uint16(len(config.ID)))
+	h.Write([]byte(config.ID))
+	h.Write([]byte(item))
+	return [sha256.Size]byte(h.Sum(nil))
 }
 
-// backendKeyForMirrorCheckpoint computes the LockBackend key for the given log
-// origin's mirror checkpoint.
 func backendKeyForMirrorCheckpoint(config *Config, origin string) [sha256.Size]byte {
-	h := sha256.New()
-
-	h.Write(asn1.NullBytes)
-	h.Write([]byte("mirror log\n"))
-
-	h.Write(config.KeyEd25519.Public().(ed25519.PublicKey))
-
-	h.Write([]byte(origin))
-	return [32]byte(h.Sum(nil))
+	return lockKey(config, "witness mirror checkpoint\n", origin)
 }
 
-// backendKeyForConfig computes the LockBackend key for the witness
-// configuration.
 func backendKeyForConfig(config *Config) [sha256.Size]byte {
-	h := sha256.New()
-
-	h.Write(asn1.NullBytes)
-	h.Write([]byte("witness config\n"))
-
-	h.Write(config.KeyEd25519.Public().(ed25519.PublicKey))
-
-	return [32]byte(h.Sum(nil))
+	return lockKey(config, "witness logs\n", "")
 }
 
-// backendKeyForLogKey computes the LockBackend key for the log vkey with the
-// given SHA-256 hash. See [storedLog].
 func backendKeyForLogKey(config *Config, hash [sha256.Size]byte) [sha256.Size]byte {
-	h := sha256.New()
-
-	h.Write(asn1.NullBytes)
-	h.Write([]byte("log key\n"))
-
-	h.Write(config.KeyEd25519.Public().(ed25519.PublicKey))
-
-	h.Write(hash[:])
-	return [32]byte(h.Sum(nil))
+	return lockKey(config, "witness log key\n", string(hash[:]))
 }
 
 // OriginHash returns the lowercase hex-encoded SHA-256 of the log origin, which
@@ -129,8 +100,6 @@ func OriginHash(origin string) string {
 
 type Witness struct {
 	c          *Config
-	s1, s2     *torchwood.CosignatureSigner // Ed25519 and ML-DSA-44 witness signers
-	sm         *torchwood.CosignatureSigner // ML-DSA-44 mirror signer
 	ticketAEAD cipher.AEAD
 	m          metrics
 
@@ -188,7 +157,7 @@ func (w *Witness) nextEntryForOrigin(origin string) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.nextEntry == -1 {
-		return 0, fmtErrorf("internal error: mirror checkpoint not fetched yet")
+		return 0, fmtErrorf("internal error: mirror not started")
 	}
 	return l.nextEntry, nil
 }
@@ -212,8 +181,8 @@ type logMeta struct {
 	Verifiers []logVerifier
 
 	// If Mirror is true, this log can use the c2sp.org/tlog-mirror endpoints.
-	// [logState.checkpoint] is the pending checkpoint, signed by the witness
-	// cosigners, while [logState.mirrorCheckpoint] is the mirror checkpoint.
+	// [logState.pending] holds the latest checkpoint the log submitted, while
+	// [logState.mirror] holds the latest fully mirrored checkpoint.
 	//
 	// As explained in c2sp.org/tlog-mirror, there is no strong locking between
 	// the pending and mirror checkpoints, aside from the latter always being
@@ -221,17 +190,33 @@ type logMeta struct {
 	Mirror bool
 }
 
+// logState holds per-log locking and mirror state. The log's latest accepted
+// tree itself is tracked by View, not here.
 type logState struct {
 	mu     sync.Mutex
 	origin string
 
-	// checkpoint should be accessed using [logState.checkpointLocked].
-	checkpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
+	// The fields below are only used for mirrored logs.
 
-	// nextEntry and mirrorCheckpoint should be accessed using
-	// [logState.mirrorCheckpointLocked].
-	nextEntry        int64                  // can be -1 if not set yet
-	mirrorCheckpoint ctlog.LockedCheckpoint // can be nil if not fetched yet
+	// pending is the latest checkpoint submitted to this process, carrying the
+	// log's signatures and View's receipt. It is kept only in memory.
+	//
+	// After a restart, the committed mirror checkpoint stands in for pending
+	// until the log submits a new checkpoint (see [Witness.loadMirrorLocked]);
+	// pending is nil only when the log has no mirror checkpoint either.
+	pending *logCheckpoint
+
+	// mirror is the committed mirror checkpoint and mirrorLock is its row in
+	// LockBackend, loaded by [Witness.loadMirrorLocked] at startup or when the
+	// log starts being mirrored. mirror.Receipt is populated if this process
+	// committed it, or if it matched View.Head when loaded.
+	mirror     *logCheckpoint
+	mirrorLock ctlog.LockedCheckpoint
+
+	// nextEntry is the next log entry index expected by add-entries. It is -1
+	// until initialized by [Witness.loadMirrorLocked] (from an existing mirror
+	// checkpoint) or [Witness.startMirror].
+	nextEntry int64
 }
 
 func newLogState(origin string) *logState {
@@ -293,80 +278,115 @@ func fetchLogKey(ctx context.Context, config *Config, hash string) (logVerifier,
 	return logVerifier{vkey: vkey, Verifier: v}, nil
 }
 
-type parsedCheckpoint struct {
+// logCheckpoint is a checkpoint carrying only verified log signatures (no
+// witness or mirror cosignatures). It represents either a pending checkpoint
+// (in memory or inside a ticket) or a mirror checkpoint stored in LockBackend.
+type logCheckpoint struct {
 	torchwood.Checkpoint
-	// Bytes are the raw checkpoint bytes, as stored in the LockBackend,
-	// including the witness and log signatures. It may be nil if the checkpoint
-	// for the empty tree was synthesized by the witness.
-	Bytes []byte
-	// UnverifiedSigs are the unverified signatures parsed from the stored
-	// checkpoint note, presumably the log's signature.
-	UnverifiedSigs []note.Signature
+	// Bytes is the re-encoded signed note (text plus LogSigs), ready to store
+	// in LockBackend or embed in a ticket. It is nil for a synthesized
+	// empty-tree checkpoint.
+	Bytes   []byte
+	LogSigs []note.Signature
+	// Receipt is View's receipt for Tree, required by MirrorKey to sign it.
+	// Nil on a mirror checkpoint loaded from LockBackend when View's head has
+	// already moved past it.
+	Receipt signer.Receipt
 }
 
-// checkpointLocked returns the current checkpoint for the log, fetching it from
-// the LockBackend if necessary. It must be called with the logState mutex held.
-//
-// If the checkpoint is empty, returns a zero-size tree with the empty tree hash.
-func (l *logState) checkpointLocked(ctx context.Context, w *Witness) (*parsedCheckpoint, error) {
-	if l.checkpoint == nil {
-		// The checkpoint must exist because it is created (empty) when the log is
-		// added to the witness config.
-		lock, err := w.c.Lock.Fetch(ctx, backendKeyForCheckpoint(w.c, l.origin))
-		if err != nil {
-			return nil, fmtErrorf("internal error: couldn't fetch checkpoint for known log")
-		}
-		l.checkpoint = lock
+// pendingLocked returns the pending checkpoint, or errNoPendingCheckpoint if
+// none has been submitted to this process and the log has no mirror checkpoint.
+// Must be called with l.mu held.
+func (l *logState) pendingLocked() (*logCheckpoint, error) {
+	if l.pending == nil {
+		return nil, errNoPendingCheckpoint
 	}
-	return w.openCheckpoint(l.origin, l.checkpoint, note.VerifierList(w.s1.Verifier(), w.s2.Verifier()))
+	return l.pending, nil
 }
 
-// mirrorCheckpointLocked works like checkpointLocked, but for the mirror
-// checkpoint. It must be called with the logState mutex held.
+// loadMirrorLocked fetches a mirrored log's committed mirror checkpoint from
+// LockBackend and updates l.mirror, l.mirrorLock, and l.nextEntry. Must be
+// called with l.mu held.
 //
-// It also populates l.nextEntry with the tree size if the mirror checkpoint had
-// not been fetched before, and returns nextEntry. This loses uncommitted
-// progress on witness restart, but avoids tracking additional state.
+// If a mirror checkpoint exists, nextEntry advances to at least its size. On
+// restart this discards uncommitted upload progress, avoiding extra persisted
+// state. If LockBackend still holds the same bytes as l.mirror, l.mirror keeps
+// its in-memory receipt.
 //
-// If there is no mirror checkpoint yet, nextEntry is -1 until
-// [Witness.startMirror] sets it.
-func (l *logState) mirrorCheckpointLocked(ctx context.Context, w *Witness) (*parsedCheckpoint, int64, error) {
-	if l.mirrorCheckpoint == nil {
-		lock, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, l.origin))
-		if err != nil {
-			return nil, 0, fmtErrorf("internal error: couldn't fetch mirror checkpoint for known log")
-		}
-		l.mirrorCheckpoint = lock
-	}
-	p, err := w.openCheckpoint(l.origin, l.mirrorCheckpoint, note.VerifierList(w.sm.Verifier()))
+// When l.pending is nil (e.g. at startup), the mirror checkpoint stands in as
+// the pending checkpoint until the log submits a new one. If it still matches
+// View.Head, loadMirrorLocked obtains a fresh receipt from View so MirrorKey
+// can re-sign it; otherwise its Receipt stays nil until the log submits again.
+func (w *Witness) loadMirrorLocked(ctx context.Context, l *logState) error {
+	lock, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, l.origin))
 	if err != nil {
-		return nil, 0, err
+		return fmt.Errorf("couldn't fetch mirror checkpoint: %w", err)
 	}
-	w.m.MirrorSize.WithLabelValues(l.origin).Set(float64(p.N))
-	if l.nextEntry == -1 && len(p.Bytes) != 0 {
-		l.nextEntry = p.N
-		w.m.MirrorNextEntry.WithLabelValues(l.origin).Set(float64(p.N))
+	if l.mirror == nil || !bytes.Equal(lock.Bytes(), l.mirror.Bytes) {
+		c, err := w.openCheckpoint(l.origin, lock)
+		if err != nil {
+			return err
+		}
+		l.mirror = c
 	}
-	return p, l.nextEntry, nil
+	l.mirrorLock = lock
+	w.m.MirrorSize.WithLabelValues(l.origin).Set(float64(l.mirror.N))
+	if len(l.mirror.Bytes) != 0 && l.nextEntry < l.mirror.N {
+		l.nextEntry = l.mirror.N
+		w.m.MirrorNextEntry.WithLabelValues(l.origin).Set(float64(l.mirror.N))
+		// If another process advanced the mirror checkpoint past our cached
+		// pending checkpoint, drop pending so clients can't upload against it.
+		if l.pending != nil && l.pending.N < l.nextEntry {
+			l.pending = nil
+		}
+	}
+	if len(l.mirror.Bytes) != 0 && l.pending == nil {
+		l.pending = l.mirror
+		if len(l.mirror.Receipt) != 0 {
+			return nil
+		}
+		head, err := w.c.View.Head(ctx, l.origin)
+		if err != nil {
+			return fmt.Errorf("couldn't get the head of the view: %w", err)
+		}
+		if head != l.mirror.Tree {
+			return nil
+		}
+		receipt, err := w.c.View.Update(ctx, l.origin, head.N, head, nil)
+		if err != nil {
+			return fmt.Errorf("couldn't get a receipt for the head of the view: %w", err)
+		}
+		c := *l.mirror
+		c.Receipt = receipt
+		l.mirror, l.pending = &c, &c
+	}
+	return nil
 }
 
-// openCheckpoint parses and verifies a stored checkpoint, returning the
-// checkpoint and its unverified signatures. If the checkpoint is empty, it
-// returns a zero-size tree with the empty tree hash.
+// openCheckpoint parses a mirror checkpoint from LockBackend and verifies the
+// log's signature. An empty value returns the zero-size empty tree.
 //
 // Note that verification here is not a security control: a malicious lock
 // backend could simply empty out the checkpoint, or roll it back.
-func (w *Witness) openCheckpoint(origin string, lock ctlog.LockedCheckpoint, v note.Verifiers) (*parsedCheckpoint, error) {
-	checkpoint := lock.Bytes()
-	if len(checkpoint) == 0 {
-		return &parsedCheckpoint{
+func (w *Witness) openCheckpoint(origin string, lock ctlog.LockedCheckpoint) (*logCheckpoint, error) {
+	if len(lock.Bytes()) == 0 {
+		return &logCheckpoint{
 			Checkpoint: torchwood.Checkpoint{
 				Origin: origin,
 				Tree:   tlog.Tree{N: 0, Hash: emptyTreeHash},
 			},
 		}, nil
 	}
+	return w.parseCheckpoint(origin, lock.Bytes())
+}
 
+// parseCheckpoint opens a log-signed checkpoint note and checks that its origin
+// matches origin.
+func (w *Witness) parseCheckpoint(origin string, checkpoint []byte) (*logCheckpoint, error) {
+	v, ok := w.verifiersForOrigin(origin)
+	if !ok {
+		return nil, fmtErrorf("internal error: no keys for known log")
+	}
 	n, err := note.Open(checkpoint, v)
 	if err != nil {
 		return nil, fmtErrorf("internal error: can't open stored checkpoint")
@@ -378,41 +398,46 @@ func (w *Witness) openCheckpoint(origin string, lock ctlog.LockedCheckpoint, v n
 	if c.Origin != origin {
 		return nil, fmtErrorf("internal error: incoherent stored checkpoint")
 	}
-	return &parsedCheckpoint{
-		Checkpoint:     c,
-		Bytes:          lock.Bytes(),
-		UnverifiedSigs: n.UnverifiedSigs,
+	return &logCheckpoint{
+		Checkpoint: c,
+		Bytes:      checkpoint,
+		LogSigs:    n.Sigs,
 	}, nil
 }
 
+func marshalNote(text string, sigs ...note.Signature) []byte {
+	return slices.Concat([]byte(text), []byte("\n"), signatureLines(sigs...))
+}
+
+func signatureLines(sigs ...note.Signature) []byte {
+	var b bytes.Buffer
+	for _, sig := range sigs {
+		fmt.Fprintf(&b, "— %s %s\n", sig.Name, sig.Base64)
+	}
+	return b.Bytes()
+}
+
 func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
-	s1, err := torchwood.NewCosignatureSigner(config.Name, config.KeyEd25519)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't create Ed25519 signer: %w", err)
+	if config.ID == "" || len(config.ID) > math.MaxUint16 {
+		return nil, fmt.Errorf("invalid witness ID %q", config.ID)
 	}
-	s2, err := torchwood.NewCosignatureSigner(config.Name, config.KeyMLDSA44)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't create ML-DSA-44 signer: %w", err)
+	if config.MirrorKey != nil {
+		name := config.MirrorKey.Verifier().Name()
+		for _, k := range config.WitnessKeys {
+			if k.Verifier().Name() == name {
+				return nil, fmt.Errorf("mirror name must be different from witness name")
+			}
+		}
+		if len(name) > 255 {
+			return nil, fmt.Errorf("mirror name too long: %d bytes (max 255)", len(name))
+		}
 	}
 
-	w := &Witness{c: config, s1: s1, s2: s2, m: initMetrics()}
+	w := &Witness{c: config, m: initMetrics()}
 
-	if config.MirrorName != "" {
-		if config.MirrorName == config.Name {
-			// This is also relied upon by [splitSignatures] callers.
-			return nil, fmt.Errorf("mirror name must be different from witness name")
-		}
-		if len(config.MirrorName) > 255 {
-			return nil, fmt.Errorf("mirror name too long: %d bytes (max 255)", len(config.MirrorName))
-		}
-		sm, err := torchwood.NewCosignatureSigner(config.MirrorName, config.KeyMirror)
-		if err != nil {
-			return nil, fmt.Errorf("couldn't create mirror ML-DSA-44 signer: %w", err)
-		}
-		w.sm = sm
-	}
 	ticketKey := make([]byte, xaes256gcm.KeySize)
 	rand.Read(ticketKey)
+	var err error
 	w.ticketAEAD, err = xaes256gcm.New(ticketKey)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create ticket AEAD: %w", err)
@@ -453,22 +478,36 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
 		w.meta[origin] = meta
 		w.logs[origin] = newLogState(origin)
 	}
+	if config.MirrorKey != nil {
+		for origin, meta := range w.meta {
+			if !meta.Mirror {
+				continue
+			}
+			l := w.logs[origin]
+			l.mu.Lock()
+			err := w.loadMirrorLocked(ctx, l)
+			l.mu.Unlock()
+			if err != nil {
+				return nil, fmt.Errorf("couldn't load mirror checkpoint of log %q: %w", origin, err)
+			}
+		}
+	}
 
 	w.m.KnownLogs.Set(float64(len(stored.Logs)))
 	w.m.MirroredLogs.Set(float64(countMirrored(w.meta)))
-	config.Log.InfoContext(ctx, "starting witness", "name", config.Name, "logs", len(stored.Logs))
+	config.Log.InfoContext(ctx, "starting witness", "id", config.ID, "logs", len(stored.Logs))
 	return w, nil
 }
 
-func (w *Witness) VerifierKeys() []string {
-	return []string{w.s1.Verifier().String(), w.s2.Verifier().String()}
-}
-
-func (w *Witness) MirrorVerifierKey() (string, bool) {
-	if w.sm == nil {
-		return "", false
+func (w *Witness) cosignerNames() []string {
+	var names []string
+	for _, k := range w.c.WitnessKeys {
+		names = append(names, k.Verifier().Name())
 	}
-	return w.sm.Verifier().String(), true
+	if w.c.MirrorKey != nil {
+		names = append(names, w.c.MirrorKey.Verifier().Name())
+	}
+	return names
 }
 
 func countMirrored(meta map[string]logMeta) int {
@@ -517,7 +556,7 @@ func (w *Witness) PullLogList(ctx context.Context, url string, mirror bool) (err
 		}
 	}()
 
-	if mirror && w.sm == nil {
+	if mirror && w.c.MirrorKey == nil {
 		return fmt.Errorf("mirror log list provided but mirror is not configured")
 	}
 
@@ -630,10 +669,10 @@ func (w *Witness) AddLogs(ctx context.Context, list string, logs []Log) error {
 }
 
 func (w *Witness) addLog(ctx context.Context, meta map[string]logMeta, list string, log Log) error {
-	if log.Origin == w.c.Name || (w.c.MirrorName != "" && log.Origin == w.c.MirrorName) {
+	if slices.Contains(w.cosignerNames(), log.Origin) {
 		return errors.New("origin collides with the witness or mirror cosigner name")
 	}
-	if log.Mirror && w.sm == nil {
+	if log.Mirror && w.c.MirrorKey == nil {
 		return errors.New("mirror is not configured")
 	}
 
@@ -652,16 +691,9 @@ func (w *Witness) addLog(ctx context.Context, meta map[string]logMeta, list stri
 		w.c.Log.InfoContext(ctx, "adding new log to witness config", "origin", log.Origin, "vkey", log.VKey,
 			"mirror", log.Mirror, "list", list)
 
-		// Create() might fail if the log was previously configured and removed,
-		// or if a previous AddLogs crashed before persisting the new config.
-		createErr := w.c.Lock.Create(ctx, backendKeyForCheckpoint(w.c, log.Origin), nil)
-		if _, err := w.c.Lock.Fetch(ctx, backendKeyForCheckpoint(w.c, log.Origin)); err != nil {
-			return fmt.Errorf("couldn't fetch empty checkpoint: %w (Create() error: %q)", err, createErr)
-		}
-
 		// Create() fails if another log has the same key.
 		hash := sha256.Sum256([]byte(log.VKey))
-		createErr = w.c.Lock.Create(ctx, backendKeyForLogKey(w.c, hash), []byte(log.VKey))
+		createErr := w.c.Lock.Create(ctx, backendKeyForLogKey(w.c, hash), []byte(log.VKey))
 		if _, err := fetchLogKey(ctx, w.c, hex.EncodeToString(hash[:])); err != nil {
 			return fmt.Errorf("couldn't fetch stored key: %w (Create() error: %q)", err, createErr)
 		}
@@ -670,6 +702,8 @@ func (w *Witness) addLog(ctx context.Context, meta map[string]logMeta, list stri
 	}
 
 	if log.Mirror && !l.Mirror {
+		// Create() might fail if the log was previously removed or if an
+		// earlier AddLogs crashed before saving the updated config.
 		createErr := w.c.Lock.Create(ctx, backendKeyForMirrorCheckpoint(w.c, log.Origin), nil)
 		if _, err := w.c.Lock.Fetch(ctx, backendKeyForMirrorCheckpoint(w.c, log.Origin)); err != nil {
 			return fmt.Errorf("couldn't fetch empty mirror checkpoint: %w (Create() error: %q)", err, createErr)
@@ -737,6 +771,12 @@ var errExtensions = fmtErrorf("invalid checkpoint: extension lines are not suppo
 var errProof = fmtErrorf("bad consistency proof")
 var errNotMirrored = fmtErrorf("log is not mirrored")
 var errNoPendingCheckpoint = fmtErrorf("no pending checkpoint for log")
+
+// errNoReceipt is returned when the loaded mirror checkpoint is standing in for
+// the pending checkpoint, but View has already moved past it (because the
+// witness restarted after a newer add-checkpoint), so MirrorKey cannot sign
+// until the log submits a checkpoint again.
+var errNoReceipt = fmtErrorf("no pending checkpoint for log since the mirror restarted")
 var errNotStarted = fmtErrorf("mirror is not ready for log")
 var errInvalidProof = fmtErrorf("invalid proof")
 var errMissingBody = fmtErrorf("missing or truncated request body")
@@ -872,73 +912,63 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
 	if newSize == 0 && newHash != emptyTreeHash {
 		return nil, errProof
 	}
-	known, err := l.checkpointLocked(ctx, w)
+
+	tree := tlog.Tree{N: newSize, Hash: newHash}
+	receipt, err := w.c.View.Update(ctx, origin, oldSize, tree, proof)
+	if err, ok := errors.AsType[*signer.ConflictError](err); ok {
+		return nil, &conflictError{err.Head.N}
+	}
+	if errors.Is(err, signer.ErrInconsistent) {
+		return nil, errProof
+	}
 	if err != nil {
-		return nil, err
-	}
-	if known.N != oldSize {
-		return nil, &conflictError{known.N}
-	}
-	if oldSize != 0 {
-		if err := tlog.CheckTree(proof, newSize, newHash, known.N, known.Hash); err != nil {
-			return nil, errProof
-		}
-	} else {
-		if len(proof) != 0 {
-			return nil, errProof
-		}
+		return nil, fmtErrorf("internal error: failed to update the view")
 	}
 
-	// To avoid parser alignment issues, sign a re-encoding of what we interpreted.
-	// If everything is working correctly, it will also be a valid signature on the
-	// original note. If not, this fails safe.
+	// Re-encode the parsed checkpoint rather than storing or publishing the
+	// submitted bytes verbatim, to avoid parser differentials, and keep only
+	// the verified log signatures so unverified ones can't collide with ours.
 	// https://bsky.app/profile/filippo.abyssdomain.expert/post/3lezjsf6wc2os
-	// Include the log's signature that we verified, but not any unverified
-	// signatures, which might be maliciously crafted to collide with our signature.
-	signed, err := note.Sign(&note.Note{Text: torchwood.Checkpoint{
-		Origin: origin, Tree: tlog.Tree{N: newSize, Hash: newHash},
-	}.String(), Sigs: submitted.Sigs}, w.s1, w.s2)
-	if err != nil {
-		// Don't return the error here and below, to avoid leaking the signature
-		// before the backend compare-and-swap succeeds, which is the ultimate
-		// check against concurrent signers and locking bugs.
-		return nil, fmtErrorf("internal error: failed to sign note")
-	}
-	sigs, err := splitSignatures(signed, w.s1.Verifier().Name())
-	if err != nil {
-		return nil, fmtErrorf("internal error: produced invalid note")
-	}
+	text := torchwood.Checkpoint{Origin: origin, Tree: tree}.String()
 
-	// It is utterly impossible for l.checkpoint to be different from known,
-	// because we hold the logState mutex and no other goroutine can update it.
-	// Still, defend against the worst possible bug and avoid weakening the
-	// compare-and-swap semantics.
-	if !bytes.Equal(l.checkpoint.Bytes(), known.Bytes) {
-		return nil, fmtErrorf("internal error: checkpoint changed while holding lock")
-	}
-	newLock, err := w.c.Lock.Replace(ctx, l.checkpoint, signed)
-	if err != nil {
-		// We don't know if it was persisted, let it be re-fetched at the next update.
-		l.checkpoint = nil
-		return nil, fmtErrorf("internal error: failed to store new checkpoint")
-	}
-	l.checkpoint = newLock
-
-	backendKey := OriginHash(origin) + "/checkpoint"
-	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {
-		// Uploading the checkpoint to the public bucket failed, but we already
-		// persisted it to the LockBackend, so witnessing can continue.
-		//
-		// We should take care not to expose the signature on the checkpoint to
-		// the outside world, because it would not be visible to monitors.
-		//
-		// Clients can hit the 409 path to get the signature again.
-		return nil, fmtErrorf("internal error: failed to upload new checkpoint to backend: %w", err)
+	if w.originIsMirrored(origin) {
+		l.pending = &logCheckpoint{
+			Checkpoint: torchwood.Checkpoint{Origin: origin, Tree: tree},
+			Bytes:      marshalNote(text, submitted.Sigs...),
+			LogSigs:    submitted.Sigs,
+			Receipt:    receipt,
+		}
 	}
 
 	w.m.LogSize.WithLabelValues(origin).Set(float64(newSize))
 
-	return sigs, nil
+	if len(w.c.WitnessKeys) == 0 {
+		// Per c2sp.org/tlog-mirror, a mirror-only server returns an empty body.
+		return nil, nil
+	}
+
+	var cosigs []note.Signature
+	for _, k := range w.c.WitnessKeys {
+		sig, err := k.SignCheckpoint(ctx, origin, tree, receipt)
+		if err != nil {
+			return nil, fmtErrorf("internal error: failed to sign note")
+		}
+		cosigs = append(cosigs, sig)
+	}
+
+	signed := marshalNote(text, slices.Concat(submitted.Sigs, cosigs)...)
+	backendKey := OriginHash(origin) + "/checkpoint"
+	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {
+		// Uploading the checkpoint to the public bucket failed, but View
+		// already accepted the tree, so witnessing can continue.
+		//
+		// Don't return the cosignatures before they are published, as monitors
+		// wouldn't see them. The client can resubmit the same checkpoint
+		// (with oldSize == newSize) to retry.
+		return nil, fmtErrorf("internal error: failed to upload new checkpoint to backend: %w", err)
+	}
+
+	return signatureLines(cosigs...), nil
 }
 
 func (w *Witness) serveSignSubtree(rw http.ResponseWriter, r *http.Request) {
@@ -1032,9 +1062,17 @@ func (w *Witness) processSignSubtreeRequest(ctx context.Context, body []byte) (c
 	}
 	labels["origin"] = origin
 
-	verifiers := []note.Verifier{w.s2.Verifier()}
-	if w.sm != nil {
-		verifiers = append(verifiers, w.sm.Verifier())
+	// Only ML-DSA-44 keys support subtree signing.
+	var keys []signer.Key
+	var verifiers []note.Verifier
+	for _, k := range append(slices.Clone(w.c.WitnessKeys), w.c.MirrorKey) {
+		if k == nil {
+			continue
+		}
+		if _, ok := k.Verifier().PublicKey().(*mldsa.PublicKey); ok {
+			keys = append(keys, k)
+			verifiers = append(verifiers, k.Verifier())
+		}
 	}
 	n, err := note.Open(noteBytes, note.VerifierList(verifiers...))
 	switch err.(type) {
@@ -1065,50 +1103,17 @@ func (w *Witness) processSignSubtreeRequest(ctx context.Context, body []byte) (c
 		return nil, errProof
 	}
 
-	var s *torchwood.CosignatureSigner
-	switch sig := n.Sigs[0]; {
-	case w.s2.Name() == sig.Name && w.s2.KeyHash() == sig.Hash:
-		s = w.s2
-	case w.sm != nil && w.sm.Name() == sig.Name && w.sm.KeyHash() == sig.Hash:
-		s = w.sm
-	default:
-		return nil, fmtErrorf("internal error: signature from unexpected key %q", sig.Name)
+	i := slices.IndexFunc(keys, func(k signer.Key) bool {
+		return k.Verifier().Name() == n.Sigs[0].Name && k.Verifier().KeyHash() == n.Sigs[0].Hash
+	})
+	if i < 0 {
+		return nil, fmtErrorf("internal error: signature from unexpected key %q", n.Sigs[0].Name)
 	}
-
-	// Safety check, we re-verify the signature on the re-serialized checkpoint
-	// using only the verifier of the signer we are about to use.
-	noteSigs, err := splitSignatures(noteBytes, s.Name())
+	sig, err := keys[i].SignSubtree(ctx, c.Origin, c.Tree, n.Sigs[0], start, end, subtreeHash, proof)
 	if err != nil {
-		return nil, fmtErrorf("internal error: failed to split signatures for signer %q", s.Name())
-	}
-	reserialized := []byte(c.String())
-	reserialized = append(reserialized, []byte("\n")...)
-	reserialized = append(reserialized, noteSigs...)
-	if _, err := note.Open(reserialized, note.VerifierList(s.Verifier())); err != nil {
-		return nil, fmtErrorf("internal error: failed to re-verify signature for signer %q", s.Name())
-	}
-
-	sig, err := s.SignSubtreeRaw(c.Origin, start, end, subtreeHash)
-	if err != nil {
-		return nil, fmtErrorf("internal error: failed to sign subtree for signer %q", s.Name())
+		return nil, fmtErrorf("internal error: failed to sign subtree for signer %q", n.Sigs[0].Name)
 	}
 	return []byte(base64.StdEncoding.EncodeToString(sig) + "\n"), nil
-}
-
-func splitSignatures(note []byte, name string) ([]byte, error) {
-	sigSplit := []byte("\n\n")
-	split := bytes.LastIndex(note, sigSplit)
-	if split < 0 {
-		return nil, errors.New("invalid note")
-	}
-	var sigs []byte
-	sigPrefix := []byte("— " + name + " ")
-	for _, line := range bytes.SplitAfter(note[split+2:], []byte("\n")) {
-		if bytes.HasPrefix(line, sigPrefix) {
-			sigs = append(sigs, line...)
-		}
-	}
-	return sigs, nil
 }
 
 // testingOnlyBeforeAddEntriesCommit, if not nil, is called by serveAddEntries
@@ -1201,7 +1206,8 @@ func (w *Witness) serveAddEntries(rw http.ResponseWriter, r *http.Request) {
 	case errUnknownLog:
 		http.Error(rw, err.Error(), http.StatusNotFound)
 		return
-	case errNoPendingCheckpoint:
+	case errNoPendingCheckpoint, errNoReceipt:
+		// The log must submit a checkpoint via add-checkpoint first.
 		http.Error(rw, err.Error(), http.StatusUnprocessableEntity)
 		return
 	case errNotMirrored:
@@ -1272,30 +1278,24 @@ func httpErrorMirrorInfo(rw http.ResponseWriter, mirrorConflict *mirrorConflictE
 	fmt.Fprintf(rw, "%s\n", base64.StdEncoding.EncodeToString(mirrorConflict.ticket))
 }
 
-func (w *Witness) processAddEntriesMetadata(ctx context.Context, origin string, uploadStart, uploadEnd int64, ticket []byte) (*parsedCheckpoint, error) {
+func (w *Witness) processAddEntriesMetadata(ctx context.Context, origin string, uploadStart, uploadEnd int64, ticket []byte) (*logCheckpoint, error) {
 	l, ok := w.stateForOrigin(origin)
 	if !ok {
 		return nil, errUnknownLog
 	}
-	if !w.originIsMirrored(origin) || w.sm == nil {
+	if !w.originIsMirrored(origin) || w.c.MirrorKey == nil {
 		return nil, errNotMirrored
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	pendingCheckpoint, err := l.checkpointLocked(ctx, w)
-	if err != nil {
-		return nil, fmtErrorf("internal error: couldn't fetch checkpoint for known log")
-	}
-	if len(pendingCheckpoint.Bytes) == 0 {
-		return nil, errNoPendingCheckpoint
-	}
-	mirrorCheckpoint, nextEntry, err := l.mirrorCheckpointLocked(ctx, w)
-	if err != nil {
-		return nil, fmtErrorf("internal error: couldn't fetch mirror checkpoint for known log")
-	}
-	if nextEntry == -1 {
+	if l.nextEntry == -1 {
 		return nil, errNotStarted
+	}
+	mirrorCheckpoint, nextEntry := l.mirror, l.nextEntry
+	pendingCheckpoint, err := l.pendingLocked()
+	if err != nil {
+		return nil, err
 	}
 
 	if mirrorCheckpoint.N > pendingCheckpoint.N {
@@ -1312,15 +1312,19 @@ func (w *Witness) processAddEntriesMetadata(ctx context.Context, origin string, 
 		return nil, w.mirrorConflict(pendingCheckpoint, nextEntry)
 	}
 
-	var resolved *parsedCheckpoint
+	var resolved *logCheckpoint
 	switch {
 	case uploadEnd == pendingCheckpoint.N:
+		if len(pendingCheckpoint.Receipt) == 0 {
+			return nil, errNoReceipt
+		}
 		resolved = pendingCheckpoint
-	case len(mirrorCheckpoint.Bytes) != 0 && uploadEnd == mirrorCheckpoint.N:
+	case len(mirrorCheckpoint.Receipt) != 0 && uploadEnd == mirrorCheckpoint.N:
 		resolved = mirrorCheckpoint
 	case len(ticket) != 0:
 		ticketCheckpoint, err := w.verifyTicket(origin, ticket)
-		if err == nil && uploadEnd == ticketCheckpoint.N {
+		// Tickets minted from a receipt-less pending checkpoint also lack a receipt.
+		if err == nil && uploadEnd == ticketCheckpoint.N && len(ticketCheckpoint.Receipt) != 0 {
 			resolved = ticketCheckpoint
 		}
 	}
@@ -1344,22 +1348,31 @@ func (w *Witness) processAddEntriesMetadata(ctx context.Context, origin string, 
 	return resolved, nil
 }
 
-func (w *Witness) mirrorConflict(pending *parsedCheckpoint, nextEntry int64) error {
-	// Encrypt the pending checkpoint, which we *might* not want to disclose, if
-	// the backend upload failed and the monitors can't see it.
+func (w *Witness) mirrorConflict(pending *logCheckpoint, nextEntry int64) error {
+	// Encrypt the ticket so the receipt stays opaque to clients and tickets are
+	// invalidated on restart.
+	plaintext := binary.BigEndian.AppendUint16(nil, uint16(len(pending.Receipt)))
+	plaintext = append(plaintext, pending.Receipt...)
+	plaintext = append(plaintext, pending.Bytes...)
+
 	nonce := make([]byte, xaes256gcm.NonceSize,
-		xaes256gcm.NonceSize+len(pending.Bytes)+xaes256gcm.Overhead)
+		xaes256gcm.NonceSize+len(plaintext)+xaes256gcm.Overhead)
 	rand.Read(nonce)
-	ad := make([]byte, 0, 1+len(w.c.MirrorName)+len(pending.Origin))
-	ad = append(ad, byte(len(w.c.MirrorName)))
-	ad = append(ad, w.c.MirrorName...)
-	ad = append(ad, []byte(pending.Origin)...)
-	ticket := w.ticketAEAD.Seal(nonce, nonce, pending.Bytes, ad)
+	ticket := w.ticketAEAD.Seal(nonce, nonce, plaintext, w.ticketAD(pending.Origin))
 
 	return &mirrorConflictError{pending: pending.N, next: nextEntry, ticket: ticket}
 }
 
-func (w *Witness) mirrorConflictNext(ctx context.Context, resolved *parsedCheckpoint) error {
+func (w *Witness) ticketAD(origin string) []byte {
+	name := w.c.MirrorKey.Verifier().Name()
+	ad := make([]byte, 0, 1+len(name)+len(origin))
+	ad = append(ad, byte(len(name)))
+	ad = append(ad, name...)
+	ad = append(ad, origin...)
+	return ad
+}
+
+func (w *Witness) mirrorConflictNext(ctx context.Context, resolved *logCheckpoint) error {
 	l, ok := w.stateForOrigin(resolved.Origin)
 	if !ok {
 		return fmtErrorf("internal error: lock not found for known log")
@@ -1367,7 +1380,7 @@ func (w *Witness) mirrorConflictNext(ctx context.Context, resolved *parsedCheckp
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.nextEntry == -1 {
-		return fmtErrorf("internal error: mirror checkpoint not fetched yet")
+		return fmtErrorf("internal error: mirror not started")
 	}
 	if l.nextEntry <= resolved.N {
 		// The client can continue the upload with the proofs it computed.
@@ -1375,54 +1388,43 @@ func (w *Witness) mirrorConflictNext(ctx context.Context, resolved *parsedCheckp
 	}
 	// The next entry moved past the checkpoint the client was using, send a
 	// fresh pending checkpoint.
-	pending, err := l.checkpointLocked(ctx, w)
+	pending, err := l.pendingLocked()
 	if err != nil {
-		return fmtErrorf("internal error: couldn't fetch checkpoint for known log")
+		return err
 	}
 	return w.mirrorConflict(pending, l.nextEntry)
 }
 
-func (w *Witness) verifyTicket(origin string, ticket []byte) (*parsedCheckpoint, error) {
+func (w *Witness) verifyTicket(origin string, ticket []byte) (*logCheckpoint, error) {
 	if len(ticket) < xaes256gcm.NonceSize {
 		return nil, errors.New("invalid ticket: too short")
 	}
 	nonce := ticket[:xaes256gcm.NonceSize]
 	ciphertext := ticket[xaes256gcm.NonceSize:]
-	ad := make([]byte, 0, 1+len(w.c.MirrorName)+len(origin))
-	ad = append(ad, byte(len(w.c.MirrorName)))
-	ad = append(ad, w.c.MirrorName...)
-	ad = append(ad, []byte(origin)...)
-	checkpointBytes, err := w.ticketAEAD.Open(nil, nonce, ciphertext, ad)
+	plaintext, err := w.ticketAEAD.Open(nil, nonce, ciphertext, w.ticketAD(origin))
 	if err != nil {
 		return nil, errors.New("invalid ticket: decryption failed")
 	}
+	if len(plaintext) < 2 {
+		return nil, errors.New("internal error: can't parse ticket")
+	}
+	receiptLen, rest := int(binary.BigEndian.Uint16(plaintext)), plaintext[2:]
+	if len(rest) < receiptLen {
+		return nil, errors.New("internal error: can't parse ticket")
+	}
+	receipt, checkpoint := rest[:receiptLen], rest[receiptLen:]
 
-	// We could have stripped our own signatures from the checkpoint, but then
-	// we'd rely on XAES-256-GCM to prevent split-views, which would be a new
-	// critical dependency. Instead, re-verify the ML-DSA-44 signature.
-	n, err := note.Open(checkpointBytes, note.VerifierList(w.s2.Verifier()))
+	// We don't rely on XAES-256-GCM for split-view protection: we re-verify
+	// the log signature here, and MirrorKey verifies the receipt before signing.
+	c, err := w.parseCheckpoint(origin, checkpoint)
 	if err != nil {
-		return nil, errors.New("internal error: can't open ticket checkpoint")
+		return nil, err
 	}
-	c, err := torchwood.ParseCheckpoint(n.Text)
-	if err != nil {
-		return nil, errors.New("internal error: can't parse ticket checkpoint")
-	}
-	if c.Origin != origin {
-		return nil, errors.New("internal error: incoherent ticket checkpoint")
-	}
-	// Drop our Ed25519 signature. The ML-DSA-44 one is already in n.Sigs.
-	n.UnverifiedSigs = slices.DeleteFunc(n.UnverifiedSigs, func(s note.Signature) bool {
-		return s.Name == w.s1.Name() && s.Hash == w.s1.Verifier().KeyHash()
-	})
-	return &parsedCheckpoint{
-		Checkpoint:     c,
-		Bytes:          checkpointBytes,
-		UnverifiedSigs: n.UnverifiedSigs,
-	}, nil
+	c.Receipt = receipt
+	return c, nil
 }
 
-func (w *Witness) processAddEntriesPackages(ctx context.Context, r io.Reader, uploadStart, uploadEnd int64, pending *parsedCheckpoint) error {
+func (w *Witness) processAddEntriesPackages(ctx context.Context, r io.Reader, uploadStart, uploadEnd int64, pending *logCheckpoint) error {
 	if uploadEnd != pending.N {
 		return fmtErrorf("internal error: upload end does not match pending checkpoint size: %d != %d", uploadEnd, pending.N)
 	}
@@ -1529,7 +1531,7 @@ func (w *Witness) processAddEntriesPackages(ctx context.Context, r io.Reader, up
 	return nil
 }
 
-func (w *Witness) processAddEntriesPackage(ctx context.Context, hashReader *torchwood.HashReaderOverlay, entries [][]byte, proof torchwood.SubtreeProof, tileStart, end int64, pending *parsedCheckpoint) error {
+func (w *Witness) processAddEntriesPackage(ctx context.Context, hashReader *torchwood.HashReaderOverlay, entries [][]byte, proof torchwood.SubtreeProof, tileStart, end int64, pending *logCheckpoint) error {
 	if len(entries) < int(end-tileStart) {
 		var err error
 		entries, err = w.completeTileFromBackend(ctx, pending.Origin, entries, tileStart, end)
@@ -1664,68 +1666,77 @@ func (w *Witness) completeTileFromBackend(ctx context.Context, origin string, en
 	return allEntries, nil
 }
 
-func (w *Witness) processAddEntriesCommit(ctx context.Context, pending *parsedCheckpoint) ([]byte, error) {
-	l, ok := w.stateForOrigin(pending.Origin)
+// processAddEntriesCommit commits c as the mirror checkpoint in LockBackend,
+// cosigns it with MirrorKey, and publishes it to Backend. Callers must have
+// already uploaded all entries up to c.N.
+//
+// c comes from [Witness.processAddEntriesMetadata] and therefore carries a
+// valid receipt from this process, allowing MirrorKey to sign it even if View
+// has since advanced.
+func (w *Witness) processAddEntriesCommit(ctx context.Context, c *logCheckpoint) ([]byte, error) {
+	l, ok := w.stateForOrigin(c.Origin)
 	if !ok {
 		return nil, fmtErrorf("internal error: lock not found for known log")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	mirrorCheckpoint, nextEntry, err := l.mirrorCheckpointLocked(ctx, w)
-	if err != nil {
-		return nil, fmtErrorf("internal error: couldn't fetch mirror checkpoint for known log")
-	}
-	if nextEntry < pending.N {
+	if l.nextEntry < c.N {
 		return nil, fmtErrorf("internal error: next entry is behind upload end")
 	}
-	if pending.Origin != mirrorCheckpoint.Origin || pending.Origin != l.origin {
-		return nil, fmtErrorf("internal error: incoherent mirror checkpoint")
-	}
-	if pending.N < mirrorCheckpoint.N {
-		newPending, err := l.checkpointLocked(ctx, w)
+	if c.N < l.mirror.N {
+		// A concurrent request committed a larger checkpoint.
+		pending, err := l.pendingLocked()
 		if err != nil {
-			return nil, fmtErrorf("internal error: couldn't fetch checkpoint for known log")
+			return nil, err
 		}
-		return nil, w.mirrorConflict(newPending, nextEntry)
+		return nil, w.mirrorConflict(pending, l.nextEntry)
 	}
 
-	if err := w.ensureCutTiles(ctx, pending, nextEntry); err != nil {
+	if err := w.ensureCutTiles(ctx, c, l.nextEntry); err != nil {
 		return nil, fmtErrorf("internal error: failed to ensure checkpoint cut tiles: %w", err)
 	}
 
-	// Same as [Witness.updateCheckpoint], sign a re-encoding of what we
-	// interpreted, to avoid parser alignment issues, and attach the log's
-	// signatures.
-	signed, err := note.Sign(&note.Note{Text: pending.String(), Sigs: pending.UnverifiedSigs}, w.sm)
+	// Update LockBackend before signing so that a failed write leaves MirrorKey
+	// able to re-sign the previous mirror checkpoint.
+	//
+	// We also run Replace when c equals the current mirror checkpoint: the CAS
+	// fails if another process has already advanced the row, preventing
+	// MirrorKey from issuing a newer timestamp on a smaller checkpoint.
+	//
+	// Here we partially defeat the compare-and-swap semantics of the
+	// LockBackend, but it's always ok to commit a mirror checkpoint of
+	// size next_entry, which we checked above.
+	lock, err := w.c.Lock.Replace(ctx, l.mirrorLock, c.Bytes)
 	if err != nil {
-		// Same as [Witness.updateCheckpoint], avoid leaking the signature until
-		// we persisted the checkpoint.
+		// Reload in case the write actually succeeded or another process
+		// advanced the row.
+		if err := w.loadMirrorLocked(ctx, l); err != nil {
+			w.c.Log.ErrorContext(ctx, "failed to reload mirror checkpoint",
+				"origin", c.Origin, "err", err)
+		}
+		return nil, fmtErrorf("internal error: failed to store new checkpoint: %w", err)
+	}
+	l.mirrorLock = lock
+	// Retain c's receipt so MirrorKey can refresh this mirror checkpoint's
+	// cosignature even after View moves on.
+	l.mirror = c
+	w.m.MirrorSize.WithLabelValues(c.Origin).Set(float64(c.N))
+
+	sig, err := w.c.MirrorKey.SignCheckpoint(ctx, c.Origin, c.Tree, c.Receipt)
+	if err != nil {
 		return nil, fmtErrorf("internal error: failed to sign note")
 	}
-	sigs, err := splitSignatures(signed, w.sm.Verifier().Name())
-	if err != nil {
-		return nil, fmtErrorf("internal error: produced invalid note")
-	}
 
-	// Here we partially defeat the compare-and-swap semantics of the
-	// LockBackend, but it's always ok to sign a mirror checkpoint of size
-	// next_entry, which we checked above.
-	newLock, err := w.c.Lock.Replace(ctx, l.mirrorCheckpoint, signed)
-	if err != nil {
-		// We don't know if it was persisted, let it be re-fetched at the next update.
-		l.mirrorCheckpoint = nil
-		return nil, fmtErrorf("internal error: failed to store new checkpoint")
-	}
-	l.mirrorCheckpoint = newLock
-	w.m.MirrorSize.WithLabelValues(pending.Origin).Set(float64(pending.N))
-
-	backendKey := "mirror/" + OriginHash(pending.Origin) + "/checkpoint"
+	// As in [Witness.updateCheckpoint], publish a re-encoded checkpoint with
+	// the verified log signatures.
+	signed := marshalNote(c.String(), append(slices.Clone(c.LogSigs), sig)...)
+	backendKey := "mirror/" + OriginHash(c.Origin) + "/checkpoint"
 	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {
 		return nil, fmtErrorf("internal error: failed to upload new checkpoint to backend: %w", err)
 	}
 
-	return sigs, nil
+	return signatureLines(sig), nil
 }
 
 // ensureCutTiles makes sure the partial hash and data tiles cut at pending.N
@@ -1733,7 +1744,7 @@ func (w *Witness) processAddEntriesCommit(ctx context.Context, pending *parsedCh
 // tree of size pending.N is fully servable per c2sp.org/tlog-tiles, and so
 // [Witness.completeTileFromBackend] can fetch the cut tile after a restart
 // resets the next entry to the mirror checkpoint.
-func (w *Witness) ensureCutTiles(ctx context.Context, pending *parsedCheckpoint, nextEntry int64) error {
+func (w *Witness) ensureCutTiles(ctx context.Context, pending *logCheckpoint, nextEntry int64) error {
 	cutW := int(pending.N % 256)
 	if cutW == 0 {
 		return nil

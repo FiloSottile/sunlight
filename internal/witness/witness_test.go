@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"testing"
 
 	"filippo.io/sunlight/internal/ctlog"
+	"filippo.io/sunlight/internal/signer"
 	"filippo.io/torchwood"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/mod/sumdb/note"
@@ -101,7 +103,7 @@ func (b *memBackend) Fetch(ctx context.Context, key string) ([]byte, error) {
 	defer b.mu.Unlock()
 	data, ok := b.m[key]
 	if !ok {
-		return nil, fmt.Errorf("key %q not found", key)
+		return nil, fmt.Errorf("key %q: %w", key, fs.ErrNotExist)
 	}
 	return bytes.Clone(data), nil
 }
@@ -115,25 +117,87 @@ func (b *memBackend) Discard(ctx context.Context, key string) error {
 
 func (b *memBackend) Metrics() []prometheus.Collector { return nil }
 
-// newTestWitness returns a Witness named example.com/witness, already configured
-// to witness origin with the given log verifier key and an empty stored
-// checkpoint.
-func newTestWitness(t *testing.T, origin, vkey string) *Witness {
+// testKeys holds the raw signers behind a test Config, so tests can verify
+// cosignatures and rebuild the Config on simulated restarts.
+type testKeys struct {
+	ed25519, mldsa, mirror *torchwood.CosignatureSigner
+}
+
+var testConfigKeys sync.Map // *Config -> *testKeys
+
+func ed25519Signer(w *Witness) *torchwood.CosignatureSigner { return configKeys(w.c).ed25519 }
+func mldsaSigner(w *Witness) *torchwood.CosignatureSigner   { return configKeys(w.c).mldsa }
+func mirrorSigner(w *Witness) *torchwood.CosignatureSigner  { return configKeys(w.c).mirror }
+
+func configKeys(c *Config) *testKeys {
+	keys, _ := testConfigKeys.Load(c)
+	return keys.(*testKeys)
+}
+
+// newTestConfig returns a Config for example.com/witness (Ed25519 and
+// ML-DSA-44) on fresh in-memory backends, with an example.com/mirror key if
+// mirror is true.
+func newTestConfig(t *testing.T, mirror bool) *Config {
 	t.Helper()
-	ctx := context.Background()
+	keys := &testKeys{}
 	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+	fatalIfErr(t, err)
+	keys.ed25519, err = torchwood.NewCosignatureSigner("example.com/witness", ed25519Key)
 	fatalIfErr(t, err)
 	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	fatalIfErr(t, err)
-	config := &Config{
-		Name:       "example.com/witness",
-		KeyEd25519: ed25519Key,
-		KeyMLDSA44: mldsaKey,
-		Backend:    newMemBackend(),
-		Lock:       newMemLockBackend(),
-		Log:        slog.New(testLogHandler(t)),
+	keys.mldsa, err = torchwood.NewCosignatureSigner("example.com/witness", mldsaKey)
+	fatalIfErr(t, err)
+	if mirror {
+		mirrorKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		fatalIfErr(t, err)
+		keys.mirror, err = torchwood.NewCosignatureSigner("example.com/mirror", mirrorKey)
+		fatalIfErr(t, err)
 	}
-	w, err := NewWitness(ctx, config)
+	return newConfigWithKeys(t, keys, newMemBackend(), newMemLockBackend())
+}
+
+// restartConfig returns a new Config with c's keys and backends on a fresh
+// signer.Software, invalidating receipts just like a process restart.
+func restartConfig(t *testing.T, c *Config) *Config {
+	t.Helper()
+	return newConfigWithKeys(t, configKeys(c), c.Backend, c.Lock)
+}
+
+func newConfigWithKeys(t *testing.T, keys *testKeys, backend ctlog.Backend, lock ctlog.LockBackend) *Config {
+	t.Helper()
+	config := &Config{
+		ID:      "https://example.com/witness",
+		Backend: backend,
+		Lock:    lock,
+		Log:     slog.New(testLogHandler(t)),
+	}
+	s := signer.NewSoftware(lock)
+	var err error
+	config.View, err = s.View(config.ID)
+	fatalIfErr(t, err)
+	for _, cs := range []*torchwood.CosignatureSigner{keys.ed25519, keys.mldsa} {
+		if cs == nil {
+			continue
+		}
+		k, err := s.Key(t.Context(), config.View, cs, true)
+		fatalIfErr(t, err)
+		config.WitnessKeys = append(config.WitnessKeys, k)
+	}
+	if keys.mirror != nil {
+		config.MirrorKey, err = s.Key(t.Context(), config.View, keys.mirror, true)
+		fatalIfErr(t, err)
+	}
+	testConfigKeys.Store(config, keys)
+	t.Cleanup(func() { testConfigKeys.Delete(config) })
+	return config
+}
+
+// newTestWitness returns a Witness named example.com/witness, already configured
+// to witness origin with the given log verifier key.
+func newTestWitness(t *testing.T, origin, vkey string) *Witness {
+	t.Helper()
+	w, err := NewWitness(context.Background(), newTestConfig(t, false))
 	fatalIfErr(t, err)
 	addTestLogs(t, w, Log{Origin: origin, VKey: vkey})
 	return w
@@ -355,16 +419,19 @@ KgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 				t.Errorf("body %q does not contain %q", body, tt.wantBody)
 			}
 			if tt.wantCode == http.StatusOK {
-				// A successful cosignature must be uploaded to the Backend at
-				// <origin hash>/checkpoint, byte-identical to the checkpoint
-				// held by the lock backend.
+				// A successful cosignature must be uploaded to Backend at
+				// <origin hash>/checkpoint and match View's head.
 				key := OriginHash(sigsumOrigin) + "/checkpoint"
 				got, err := w.c.Backend.Fetch(context.Background(), key)
 				fatalIfErr(t, err)
-				lock, err := w.c.Lock.Fetch(context.Background(), backendKeyForCheckpoint(w.c, sigsumOrigin))
+				n, err := note.Open(got, note.VerifierList(ed25519Signer(w).Verifier(), mldsaSigner(w).Verifier()))
 				fatalIfErr(t, err)
-				if !bytes.Equal(got, lock.Bytes()) {
-					t.Errorf("backend checkpoint does not match locked checkpoint:\n backend: %q\n locked:  %q", got, lock.Bytes())
+				c, err := torchwood.ParseCheckpoint(n.Text)
+				fatalIfErr(t, err)
+				head, err := w.c.View.Head(context.Background(), sigsumOrigin)
+				fatalIfErr(t, err)
+				if c.Tree != head || len(n.Sigs) != 2 {
+					t.Errorf("backend checkpoint does not match the head of the view %v:\n%s", head, got)
 				}
 			}
 		})
@@ -495,7 +562,7 @@ func TestGrowFromSizeZero(t *testing.T) {
 	// The returned cosignature must verify against the submitted checkpoint and
 	// cover the whole size-5 tree.
 	full := append(append([]byte{}, cp5...), body...)
-	n, err := note.Open(full, note.VerifierList(w.s1.Verifier()))
+	n, err := note.Open(full, note.VerifierList(ed25519Signer(w).Verifier()))
 	if err != nil {
 		t.Fatalf("witness cosignature does not verify: %v", err)
 	}
@@ -523,7 +590,7 @@ func TestResponseIsOnlyWitnessCosignature(t *testing.T) {
 	if n := strings.Count(body, "— "); n != 2 {
 		t.Errorf("response has %d signature lines, want 2 (only the witness's): %q", n, body)
 	}
-	if !strings.Contains(body, "— "+w.s1.Verifier().Name()+" ") {
+	if !strings.Contains(body, "— "+ed25519Signer(w).Verifier().Name()+" ") {
 		t.Errorf("response does not contain the witness's cosignature: %q", body)
 	}
 	if strings.Contains(body, "— "+origin+" ") {
@@ -531,14 +598,14 @@ func TestResponseIsOnlyWitnessCosignature(t *testing.T) {
 	}
 
 	full := append(append([]byte{}, cp...), body...)
-	n, err := note.Open(full, note.VerifierList(w.s1.Verifier(), w.s2.Verifier()))
+	n, err := note.Open(full, note.VerifierList(ed25519Signer(w).Verifier(), mldsaSigner(w).Verifier()))
 	fatalIfErr(t, err)
 	var s1Found, s2Found bool
 	for _, sig := range n.Sigs {
 		switch sig.Hash {
-		case w.s1.Verifier().KeyHash():
+		case ed25519Signer(w).Verifier().KeyHash():
 			s1Found = true
-		case w.s2.Verifier().KeyHash():
+		case mldsaSigner(w).Verifier().KeyHash():
 			s2Found = true
 		}
 	}
@@ -653,16 +720,16 @@ func decodeSubtreeSig(t *testing.T, body string) []byte {
 func witnessSigLines(t *testing.T, w *Witness, cosigs string) (ed25519Line, mldsaLine string) {
 	t.Helper()
 	for line := range strings.Lines(cosigs) {
-		rest, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "— "+w.s1.Verifier().Name()+" ")
+		rest, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "— "+ed25519Signer(w).Verifier().Name()+" ")
 		if !ok {
 			continue
 		}
 		blob, err := base64.StdEncoding.DecodeString(rest)
 		fatalIfErr(t, err)
 		switch binary.BigEndian.Uint32(blob[:4]) {
-		case w.s1.Verifier().KeyHash():
+		case ed25519Signer(w).Verifier().KeyHash():
 			ed25519Line = line
-		case w.s2.Verifier().KeyHash():
+		case mldsaSigner(w).Verifier().KeyHash():
 			mldsaLine = line
 		}
 	}
@@ -814,7 +881,7 @@ func TestSignSubtree(t *testing.T) {
 			}
 			// A success response must be exactly one base64-encoded subtree
 			// cosignature from the witness's ML-DSA-44 key.
-			if !w.s2.Verifier().VerifySubtreeRaw(origin, tt.start, tt.end, tt.hash, decodeSubtreeSig(t, body)) {
+			if !mldsaSigner(w).Verifier().VerifySubtreeRaw(origin, tt.start, tt.end, tt.hash, decodeSubtreeSig(t, body)) {
 				t.Errorf("cosignature does not verify over subtree [%d, %d): %q", tt.start, tt.end, body)
 			}
 		})
@@ -829,7 +896,7 @@ func TestSignSubtree(t *testing.T) {
 // stored note is later re-opened with the witness's verifier.
 func forgeWitnessSigLine(t *testing.T, w *Witness) string {
 	t.Helper()
-	v := w.s1.Verifier()
+	v := ed25519Signer(w).Verifier()
 	var blob [4 + ed25519.SignatureSize]byte
 	binary.BigEndian.PutUint32(blob[:4], v.KeyHash())
 	// blob[4:] is left as zeros: a signature that cannot verify.
@@ -858,30 +925,26 @@ func TestForgedWitnessSigLineDoesNotPoisonState(t *testing.T) {
 		t.Fatalf("cosigning checkpoint with forged witness line: got %d, want 200 (body %q)", code, body)
 	}
 
-	// The witness must have stored only the signatures it verified plus its own,
-	// so a subsequent legitimate request still succeeds. Before the fix the stored
-	// note carried the forged line and this failed with 500.
+	// The witness must have kept only the signatures it verified plus its own,
+	// so a subsequent legitimate request still succeeds.
 	cp5 := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}, {4}, {5}}, "")
 	if code, body := addCheckpoint(t, w, request(0, nil, cp5)); code != http.StatusOK {
 		t.Fatalf("growing after submit with forged witness line: got %d, want 200 (body %q)", code, body)
 	}
 
-	// The stored checkpoint must open under the witness's own verifier (so later
-	// requests can re-open it) and must still carry a valid log signature (so the
-	// witness can prove the checkpoint it cosigned was genuinely log-signed). The
-	// forged line must be gone.
-	lc, ok := w.stateForOrigin(origin)
-	if !ok {
-		t.Fatal("no stored checkpoint for origin")
-	}
-	stored := lc.checkpoint.Bytes()
-	if _, err := note.Open(stored, note.VerifierList(w.s1.Verifier())); err != nil {
-		t.Errorf("stored checkpoint does not open with witness verifier: %v", err)
+	// The published checkpoint must open under the witness's own verifier and
+	// must still carry a valid log signature (so the witness can prove the
+	// checkpoint it cosigned was genuinely log-signed). The forged line must be
+	// gone.
+	stored, err := w.c.Backend.Fetch(context.Background(), OriginHash(origin)+"/checkpoint")
+	fatalIfErr(t, err)
+	if _, err := note.Open(stored, note.VerifierList(ed25519Signer(w).Verifier())); err != nil {
+		t.Errorf("published checkpoint does not open with witness verifier: %v", err)
 	}
 	logVerifier, err := note.NewVerifier(vkey)
 	fatalIfErr(t, err)
 	if _, err := note.Open(stored, note.VerifierList(logVerifier)); err != nil {
-		t.Errorf("stored checkpoint does not retain a valid log signature: %v", err)
+		t.Errorf("published checkpoint does not retain a valid log signature: %v", err)
 	}
 }
 
@@ -960,7 +1023,7 @@ func TestAddLogs(t *testing.T) {
 	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 
 	// The logs are loaded again at the next start.
-	w, err := NewWitness(ctx, w.c)
+	w, err := NewWitness(ctx, restartConfig(t, w.c))
 	fatalIfErr(t, err)
 	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 }
@@ -990,7 +1053,7 @@ func TestStoredLogKeys(t *testing.T) {
 		t.Errorf("stored key is %q, want %q", key.Bytes(), vkey)
 	}
 
-	w, err = NewWitness(ctx, w.c)
+	w, err = NewWitness(ctx, restartConfig(t, w.c))
 	fatalIfErr(t, err)
 	for _, origin := range []string{"example.com/ca/1", "example.com/ca/2"} {
 		l, ok := w.metaForOrigin(origin)
@@ -1004,7 +1067,7 @@ func TestStoredLogKeys(t *testing.T) {
 	fatalIfErr(t, err)
 	_, err = w.c.Lock.Replace(ctx, key, []byte(otherKey))
 	fatalIfErr(t, err)
-	if _, err := NewWitness(ctx, w.c); err == nil {
+	if _, err := NewWitness(ctx, restartConfig(t, w.c)); err == nil {
 		t.Error("NewWitness loaded a key that doesn't match its hash")
 	}
 }

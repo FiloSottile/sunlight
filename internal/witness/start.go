@@ -35,8 +35,8 @@ var logClient = &http.Client{
 // 256, the size of an entry package. To compute the tree, the mirror needs the
 // hashes of the subtrees before the start. Those hashes are in the tiles above
 // level 0 that are partial in the tree of the start size. startMirror fetches
-// those tiles from the log, checks them against the pending checkpoint, and
-// stores them. If the log didn't submit a checkpoint yet, startMirror first
+// those tiles from the log, checks them against the head of the view, and
+// stores them. If the view has no head for the log yet, startMirror first
 // fetches the checkpoint of the log, and submits it as the log would.
 //
 // The resulting next entry is not recorded. If the witness restarts before the
@@ -47,12 +47,15 @@ func (w *Witness) startMirror(ctx context.Context, log Log) error {
 		return fmtErrorf("internal error: lock not found for known log")
 	}
 	l.mu.Lock()
-	_, nextEntry, err := l.mirrorCheckpointLocked(ctx, w)
-	if err == nil && nextEntry == -1 && log.MinIndex == 0 {
-		nextEntry = 0
+	var err error
+	if l.mirror == nil {
+		err = w.loadMirrorLocked(ctx, l)
+	}
+	if err == nil && l.nextEntry == -1 && log.MinIndex == 0 {
 		l.nextEntry = 0
 		w.m.MirrorNextEntry.WithLabelValues(log.Origin).Set(0)
 	}
+	nextEntry := l.nextEntry
 	l.mu.Unlock()
 	if err != nil || nextEntry != -1 {
 		return err
@@ -62,11 +65,11 @@ func (w *Witness) startMirror(ctx context.Context, log Log) error {
 	defer cancel()
 	r := &logReader{prefix: log.Prefix, tiles: make(map[tlog.Tile][]byte)}
 
-	pending, err := w.pendingCheckpoint(ctx, l)
+	head, err := w.c.View.Head(ctx, log.Origin)
 	if err != nil {
-		return err
+		return fmt.Errorf("couldn't get the head of the view: %w", err)
 	}
-	if len(pending.Bytes) == 0 {
+	if head.N == 0 {
 		checkpoint, err := r.ReadEndpoint(ctx, "checkpoint")
 		if err != nil {
 			return fmt.Errorf("couldn't fetch checkpoint: %w", err)
@@ -79,21 +82,21 @@ func (w *Witness) startMirror(ctx context.Context, log Log) error {
 		if _, ok := err.(*conflictError); err != nil && !ok {
 			return fmt.Errorf("couldn't add fetched checkpoint: %w", err)
 		}
-		pending, err = w.pendingCheckpoint(ctx, l)
+		head, err = w.c.View.Head(ctx, log.Origin)
 		if err != nil {
-			return err
+			return fmt.Errorf("couldn't get the head of the view: %w", err)
 		}
 	}
 
-	// A log has at least MinIndex entries, so a smaller pending checkpoint is
-	// an old one. The log has to submit a new checkpoint first.
-	if pending.N < log.MinIndex && log.MinIndex != math.MaxInt64 {
-		return fmt.Errorf("pending checkpoint has size %d, before minimum index %d", pending.N, log.MinIndex)
+	// A log has at least MinIndex entries, so a smaller head is an old one.
+	// The log has to submit a new checkpoint first.
+	if head.N < log.MinIndex && log.MinIndex != math.MaxInt64 {
+		return fmt.Errorf("the head of the view has size %d, before minimum index %d", head.N, log.MinIndex)
 	}
-	start := min(log.MinIndex, pending.N)
+	start := min(log.MinIndex, head.N)
 	start -= start % 256
 
-	hashes := torchwood.TileHashReaderWithContext(ctx, pending.Tree, r)
+	hashes := torchwood.TileHashReaderWithContext(ctx, head, r)
 	for level := 1; start>>(torchwood.TileHeight*level) > 0; level++ {
 		// The tile at this level that is partial in the tree of size start.
 		width := start >> (torchwood.TileHeight * level)
@@ -112,18 +115,18 @@ func (w *Witness) startMirror(ctx context.Context, log Log) error {
 	}
 
 	w.c.Log.InfoContext(ctx, "starting to mirror log at its minimum index", "origin", log.Origin,
-		"min_index", log.MinIndex, "pending", pending.N, "next_entry", start)
+		"min_index", log.MinIndex, "head", head.N, "next_entry", start)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.nextEntry = start
 	w.m.MirrorNextEntry.WithLabelValues(log.Origin).Set(float64(start))
+	// If a previous add-checkpoint updated View but failed before updating
+	// l.pending, l.pending may be smaller than start. Drop it so clients can't
+	// upload against a checkpoint behind nextEntry.
+	if l.pending != nil && l.pending.N < start {
+		l.pending = nil
+	}
 	return nil
-}
-
-func (w *Witness) pendingCheckpoint(ctx context.Context, l *logState) (*parsedCheckpoint, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.checkpointLocked(ctx, w)
 }
 
 // logReader is a [torchwood.TileReader] that reads a log from its

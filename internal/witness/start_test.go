@@ -98,8 +98,8 @@ func checkMirrorInfo(t *testing.T, w *Witness, log *testMirrorLog, wantPending, 
 func checkNotStarted(t *testing.T, w *Witness, log *testMirrorLog) {
 	t.Helper()
 	code, body := postAddEntries(t, w, log.addEntriesBody(t, 0, 0, 0, nil, 0))
-	if code != http.StatusServiceUnavailable && code != http.StatusUnprocessableEntity {
-		t.Fatalf("add-entries [0, 0): got %d, want 503 or 422 (body %q)", code, body)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("add-entries [0, 0): got %d, want 503 (body %q)", code, body)
 	}
 }
 
@@ -159,8 +159,12 @@ func TestMirrorMinIndex(t *testing.T) {
 
 	// After a restart, the next entry is the size of the mirror checkpoint,
 	// and the minimum index doesn't matter anymore.
-	w, err := NewWitness(t.Context(), w.c)
+	w, err := NewWitness(t.Context(), restartConfig(t, w.c))
 	fatalIfErr(t, err)
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 140000, 140000))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint for the head: got %d, body %q", code, body)
+	}
 	checkMirrorInfo(t, w, log, 140000, 140000)
 	addTestLogs(t, w, mirrorLog)
 	checkMirrorInfo(t, w, log, 140000, 140000)
@@ -185,17 +189,21 @@ func TestMirrorMinIndexRestart(t *testing.T) {
 	}
 	srv.takeRequests()
 
-	w, err := NewWitness(t.Context(), w.c)
+	w, err := NewWitness(t.Context(), restartConfig(t, w.c))
 	fatalIfErr(t, err)
 	code, body = postAddEntries(t, w, log.addEntriesBody(t, start+3*256, 70000, 70000, nil, 0))
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("add-entries before the log is added again: got %d, want 503 (body %q)", code, body)
 	}
 
-	// The pending checkpoint is already there, so only the tiles are fetched.
+	// The view already has a head, so only the tiles are fetched.
 	addTestLogs(t, w, mirrorLog)
 	if got := srv.takeRequests(); len(got) == 0 || slices.Contains(got, "checkpoint") {
 		t.Errorf("got requests %q", got)
+	}
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 70000, 70000))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint for the head: got %d, body %q", code, body)
 	}
 	checkMirrorInfo(t, w, log, 70000, start)
 	code, body = postAddEntries(t, w, log.addEntriesBody(t, start, 70000, 70000, nil, 0))
@@ -206,8 +214,8 @@ func TestMirrorMinIndexRestart(t *testing.T) {
 	checkMirrorTreeFrom(t, w, log, 70000, start)
 }
 
-// TestMirrorMinIndexPending starts a mirror from a pending checkpoint that
-// the log submitted, which is older than the tree the log serves.
+// TestMirrorMinIndexPending starts a mirror from a checkpoint that the log
+// submitted, which is older than the tree the log serves.
 func TestMirrorMinIndexPending(t *testing.T) {
 	log := newTestMirrorLog(t, "example.com/testlog")
 	log.grow(t, 140000)
@@ -219,7 +227,7 @@ func TestMirrorMinIndexPending(t *testing.T) {
 		t.Fatalf("add-checkpoint: got %d, body %q", code, body)
 	}
 
-	// The pending checkpoint is from before the minimum index, so the mirror
+	// The head of the view is from before the minimum index, so the mirror
 	// can't start from it.
 	const minIndex, start = 66000, 257 * 256
 	mirrorLog := Log{Origin: log.origin, VKey: log.vkey, Mirror: true, MinIndex: minIndex, Prefix: srv.url}
@@ -344,7 +352,7 @@ func TestMirrorNotReady(t *testing.T) {
 		t.Fatalf("add-checkpoint: got %d, body %q", code, body)
 	}
 
-	w, err := NewWitness(t.Context(), w.c)
+	w, err := NewWitness(t.Context(), restartConfig(t, w.c))
 	fatalIfErr(t, err)
 	code, body = postAddEntries(t, w, log.addEntriesBody(t, 0, 600, 600, nil, 0))
 	if code != http.StatusServiceUnavailable {
@@ -352,6 +360,10 @@ func TestMirrorNotReady(t *testing.T) {
 	}
 
 	addTestLogs(t, w, Log{Origin: log.origin, VKey: log.vkey, Mirror: true})
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 600, 600))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint for the head: got %d, body %q", code, body)
+	}
 	code, body = postAddEntries(t, w, log.addEntriesBody(t, 0, 600, 600, nil, 0))
 	if code != http.StatusOK {
 		t.Fatalf("add-entries [0, 600): got %d, body %q", code, body)

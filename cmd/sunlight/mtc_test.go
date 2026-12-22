@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"crypto/mldsa"
 	"log/slog"
 	"os"
@@ -13,7 +12,9 @@ import (
 	"crawshaw.io/sqlite/sqlitex"
 	"filippo.io/sunlight/internal/cosigners"
 	"filippo.io/sunlight/internal/ctlog"
+	"filippo.io/sunlight/internal/signer"
 	"filippo.io/sunlight/internal/witness"
+	"filippo.io/torchwood"
 )
 
 // TestMTCIssuerLogs adds the MTC logs of a copy of the MTC cosigners list
@@ -71,27 +72,30 @@ func TestMTCIssuerLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, witnessKey, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	witnessKeyMLDSA, err := mldsa.GenerateKey(mldsa.MLDSA44())
-	if err != nil {
-		t.Fatal(err)
-	}
 	mirrorKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {
 		t.Fatal(err)
 	}
+	mirror, err := torchwood.NewCosignatureSigner("example.com/mirror", mirrorKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sgn := signer.NewSoftware(lock)
+	view, err := sgn.View("https://example.com/mirror")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := sgn.Key(ctx, view, mirror, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	config := &witness.Config{
-		Name:       "example.com/witness",
-		KeyEd25519: witnessKey,
-		KeyMLDSA44: witnessKeyMLDSA,
-		MirrorName: "example.com/mirror",
-		KeyMirror:  mirrorKey,
-		Backend:    backend,
-		Lock:       lock,
-		Log:        logger,
+		ID:        "https://example.com/mirror",
+		View:      view,
+		MirrorKey: key,
+		Backend:   backend,
+		Lock:      lock,
+		Log:       logger,
 	}
 	w, err := witness.NewWitness(ctx, config)
 	if err != nil {

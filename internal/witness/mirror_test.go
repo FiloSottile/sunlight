@@ -5,15 +5,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,30 +34,15 @@ import (
 func newTestMirrorWitness(t *testing.T, logs ...*testMirrorLog) *Witness {
 	t.Helper()
 	ctx := context.Background()
-	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
-	fatalIfErr(t, err)
-	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
-	fatalIfErr(t, err)
-	mirrorKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
-	fatalIfErr(t, err)
-	config := &Config{
-		Name:       "example.com/witness",
-		KeyEd25519: ed25519Key,
-		KeyMLDSA44: mldsaKey,
-		MirrorName: "example.com/mirror",
-		KeyMirror:  mirrorKey,
-		Backend:    newMemBackend(),
-		Lock:       newMemLockBackend(),
-		Log:        slog.New(testLogHandler(t)),
-	}
-	// Check the serving invariant on every mirror checkpoint signing,
+	config := newTestConfig(t, true)
+	// Check the serving invariant every time a mirror checkpoint is stored,
 	// including by witnesses restarted with restartWitness.
 	mirrorKeys := make(map[[sha256.Size]byte]string)
 	for _, l := range logs {
 		mirrorKeys[backendKeyForMirrorCheckpoint(config, l.origin)] = l.origin
 	}
 	config.Lock = &mirrorCommitCheckingLock{LockBackend: config.Lock, t: t,
-		backend: config.Backend, mirrorKeys: mirrorKeys, mirrorName: config.MirrorName}
+		backend: config.Backend, mirrorKeys: mirrorKeys}
 	w, err := NewWitness(ctx, config)
 	fatalIfErr(t, err)
 	for _, l := range logs {
@@ -69,14 +52,13 @@ func newTestMirrorWitness(t *testing.T, logs ...*testMirrorLog) *Witness {
 }
 
 // mirrorCommitCheckingLock wraps the test LockBackend to check, every time a
-// mirror checkpoint is about to be persisted, that the tree it signs is fully
-// servable from the data backend.
+// mirror checkpoint is saved, that it carries only log signatures and that its
+// tree is already fully servable from the data backend.
 type mirrorCommitCheckingLock struct {
 	ctlog.LockBackend
 	t          *testing.T
 	backend    ctlog.Backend
 	mirrorKeys map[[sha256.Size]byte]string
-	mirrorName string
 }
 
 func (l *mirrorCommitCheckingLock) Replace(ctx context.Context, old ctlog.LockedCheckpoint, new []byte) (ctlog.LockedCheckpoint, error) {
@@ -89,41 +71,32 @@ func (l *mirrorCommitCheckingLock) Replace(ctx context.Context, old ctlog.Locked
 		} else if c.Origin != origin {
 			l.t.Errorf("mirror checkpoint being persisted has origin %q, want %q", c.Origin, origin)
 		} else {
-			checkMirrorCheckpointSigNames(l.t, origin, l.mirrorName, string(sigs))
+			checkStoredCheckpointSigNames(l.t, origin, string(sigs))
 			checkMirrorTilesAvailable(l.t, l.backend, origin, c.N)
 		}
 	}
 	return l.LockBackend.Replace(ctx, old, new)
 }
 
-// checkMirrorCheckpointSigNames checks that the signature lines of a mirror
-// checkpoint are only from the log and the mirror, at least one each. In
-// particular, the witness's own cosignatures on the pending checkpoint must
-// not survive into the mirror checkpoint.
-func checkMirrorCheckpointSigNames(t *testing.T, origin, mirrorName, sigs string) {
+// checkStoredCheckpointSigNames checks that a stored checkpoint only carries
+// log signatures and no witness or mirror cosignatures.
+func checkStoredCheckpointSigNames(t *testing.T, origin, sigs string) {
 	t.Helper()
-	var logSigs, mirrorSigs int
+	var logSigs int
 	for line := range strings.Lines(sigs) {
 		rest, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "— ")
 		if !ok {
-			t.Errorf("malformed mirror checkpoint signature line %q", line)
+			t.Errorf("malformed stored checkpoint signature line %q", line)
 			continue
 		}
-		name, _, _ := strings.Cut(rest, " ")
-		switch name {
-		case origin:
-			logSigs++
-		case mirrorName:
-			mirrorSigs++
-		default:
-			t.Errorf("mirror checkpoint has signature from %q, want only %q and %q", name, origin, mirrorName)
+		if name, _, _ := strings.Cut(rest, " "); name != origin {
+			t.Errorf("stored checkpoint has signature from %q, want only %q", name, origin)
+			continue
 		}
+		logSigs++
 	}
 	if logSigs == 0 {
-		t.Errorf("mirror checkpoint is missing the log signature")
-	}
-	if mirrorSigs == 0 {
-		t.Errorf("mirror checkpoint is missing the mirror cosignature")
+		t.Errorf("stored checkpoint is missing the log signature")
 	}
 }
 
@@ -353,7 +326,7 @@ func checkMirrorSigs(t *testing.T, w *Witness, log *testMirrorLog, size int64, b
 	text := torchwood.Checkpoint{
 		Origin: log.origin, Tree: tlog.Tree{N: size, Hash: log.treeHash(t, size)},
 	}.String()
-	n, err := note.Open([]byte(text+"\n"+body), note.VerifierList(w.sm.Verifier()))
+	n, err := note.Open([]byte(text+"\n"+body), note.VerifierList(mirrorSigner(w).Verifier()))
 	if err != nil {
 		t.Errorf("mirror cosignature does not verify over the checkpoint at size %d: %v\nbody: %q", size, err, body)
 	} else if len(n.Sigs) != lines {
@@ -385,7 +358,7 @@ func checkMirrorTreeFrom(t *testing.T, w *Witness, log *testMirrorLog, size, min
 	fatalIfErr(t, err)
 	logVerifier, err := note.NewVerifier(log.vkey)
 	fatalIfErr(t, err)
-	n, err := note.Open(checkpoint, note.VerifierList(logVerifier, w.sm.Verifier()))
+	n, err := note.Open(checkpoint, note.VerifierList(logVerifier, mirrorSigner(w).Verifier()))
 	if err != nil {
 		t.Fatalf("can't open mirror checkpoint: %v\n%s", err, checkpoint)
 	}
@@ -394,7 +367,7 @@ func checkMirrorTreeFrom(t *testing.T, w *Witness, log *testMirrorLog, size, min
 		switch sig.Hash {
 		case logVerifier.KeyHash():
 			logSig = true
-		case w.sm.Verifier().KeyHash():
+		case mirrorSigner(w).Verifier().KeyHash():
 			mirrorSig = true
 		}
 	}
@@ -566,8 +539,8 @@ func TestSignSubtreeMirror(t *testing.T) {
 	fatalIfErr(t, err)
 
 	hash, proof := proveSubtree(t, log.entries, 256, 512)
-	mirrorSigned := onlySignatureFrom(t, string(mirrorCheckpoint), w.sm)
-	witnessSigned := onlySignatureFrom(t, string(pendingCheckpoint), w.s2)
+	mirrorSigned := onlySignatureFrom(t, string(mirrorCheckpoint), mirrorSigner(w))
+	witnessSigned := onlySignatureFrom(t, string(pendingCheckpoint), mldsaSigner(w))
 
 	// checkSubtreeSig verifies that body is exactly a subtree cosignature from
 	// want, and not from the other signer.
@@ -587,7 +560,7 @@ func TestSignSubtreeMirror(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("got status %d, body %q", code, body)
 		}
-		checkSubtreeSig(t, body, w.sm, w.s2)
+		checkSubtreeSig(t, body, mirrorSigner(w), mldsaSigner(w))
 	})
 
 	t.Run("pending checkpoint", func(t *testing.T) {
@@ -595,7 +568,7 @@ func TestSignSubtreeMirror(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("got status %d, body %q", code, body)
 		}
-		checkSubtreeSig(t, body, w.s2, w.sm)
+		checkSubtreeSig(t, body, mldsaSigner(w), mirrorSigner(w))
 	})
 
 	t.Run("mirror and witness signatures", func(t *testing.T) {
@@ -634,7 +607,7 @@ func TestSignSubtreeMirror(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("got status %d, body %q", code, body)
 		}
-		checkSubtreeSig(t, body, w.sm, w.s2)
+		checkSubtreeSig(t, body, mirrorSigner(w), mldsaSigner(w))
 	})
 }
 
@@ -910,50 +883,137 @@ func TestMirrorLargeLog(t *testing.T) {
 	checkMirrorTree(t, w, log, size)
 }
 
-// TestMirrorFreshSignature exercises the add-entries special case that returns
-// fresh mirror cosignatures when upload_start and upload_end are both the
-// mirror checkpoint size, even with the pending checkpoint and the next entry
-// ahead of the mirror checkpoint.
+// TestMirrorFreshSignature checks the add-entries special case where
+// upload_start and upload_end both equal the mirror checkpoint size, even
+// after the pending checkpoint and next entry have moved ahead.
 func TestMirrorFreshSignature(t *testing.T) {
-	log := newTestMirrorLog(t, "example.com/testlog")
-	w := newTestMirrorWitness(t, log)
-	log.grow(t, 600)
-	code, body := addCheckpoint(t, w, log.addCheckpointBody(t, 0, 600))
-	if code != http.StatusOK {
-		t.Fatalf("add-checkpoint: got %d, body %q", code, body)
-	}
-	code, body = postAddEntries(t, w, log.addEntriesBody(t, 0, 600, 600, nil, 0))
-	if code != http.StatusOK {
-		t.Fatalf("add-entries [0, 600): got %d, body %q", code, body)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		log := newTestMirrorLog(t, "example.com/testlog")
+		w := newTestMirrorWitness(t, log)
+		log.grow(t, 600)
+		code, body := addCheckpoint(t, w, log.addCheckpointBody(t, 0, 600))
+		if code != http.StatusOK {
+			t.Fatalf("add-checkpoint: got %d, body %q", code, body)
+		}
+		code, body = postAddEntries(t, w, log.addEntriesBody(t, 0, 600, 600, nil, 0))
+		if code != http.StatusOK {
+			t.Fatalf("add-entries [0, 600): got %d, body %q", code, body)
+		}
+		before := mirrorSigTimestamp(t, w, log, 600, body)
 
-	// Move the pending checkpoint to 1200 and the next entry to 768, both
-	// ahead of the mirror checkpoint at 600.
-	log.grow(t, 600)
-	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 600, 1200))
-	if code != http.StatusOK {
-		t.Fatalf("add-checkpoint 600->1200: got %d, body %q", code, body)
-	}
-	code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 1200, 1200, nil, 1))
-	if code != http.StatusAccepted {
-		t.Fatalf("prefix [600, 768): got %d, want 202 (body %q)", code, body)
-	}
-	pending, next, _ := parseMirrorInfo(t, body)
-	if pending != 1200 || next != 768 {
-		t.Errorf("got pending %d and next %d, want 1200 and 768", pending, next)
-	}
+		// Move the pending checkpoint to 1200 and the next entry to 768, both
+		// ahead of the mirror checkpoint at 600.
+		log.grow(t, 600)
+		code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 600, 1200))
+		if code != http.StatusOK {
+			t.Fatalf("add-checkpoint 600->1200: got %d, body %q", code, body)
+		}
+		code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 1200, 1200, nil, 1))
+		if code != http.StatusAccepted {
+			t.Fatalf("prefix [600, 768): got %d, want 202 (body %q)", code, body)
+		}
+		pending, next, _ := parseMirrorInfo(t, body)
+		if pending != 1200 || next != 768 {
+			t.Errorf("got pending %d and next %d, want 1200 and 768", pending, next)
+		}
 
-	// A request for [600, 600) returns fresh signatures on the mirror
-	// checkpoint, even if 600 is behind the next entry and no longer a
-	// retained pending checkpoint value.
-	code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 600, 600, nil, 0))
-	if code != http.StatusOK {
-		t.Fatalf("add-entries [600, 600): got %d, body %q", code, body)
-	}
-	checkMirrorSigs(t, w, log, 600, body)
+		// The witness retains the mirror checkpoint's receipt, so MirrorKey can
+		// still re-sign 600 with a fresh timestamp after View moved to 1200.
+		time.Sleep(time.Hour)
+		code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 600, 600, nil, 0))
+		if code != http.StatusOK {
+			t.Fatalf("add-entries [600, 600): got %d, body %q", code, body)
+		}
+		checkMirrorSigs(t, w, log, 600, body)
+		if got := mirrorSigTimestamp(t, w, log, 600, body); got != before+3600 {
+			t.Errorf("refreshed cosignature timestamp = %d, want %d", got, before+3600)
+		}
 
-	// The mirror checkpoint did not move.
-	checkMirrorTree(t, w, log, 600)
+		// The mirror checkpoint did not move.
+		checkMirrorTree(t, w, log, 600)
+
+		// After a restart the receipt for 600 is gone and View is at 1200.
+		// add-entries returns 422 until the log resubmits its checkpoint, and
+		// 409 afterward directing the client to the pending checkpoint.
+		w, err := NewWitness(t.Context(), restartConfig(t, w.c))
+		fatalIfErr(t, err)
+		code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 600, 600, nil, 0))
+		if code != http.StatusUnprocessableEntity {
+			t.Fatalf("add-entries [600, 600) after a restart: got %d, want 422 (body %q)", code, body)
+		}
+		code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 1200, 1200))
+		if code != http.StatusOK {
+			t.Fatalf("add-checkpoint 1200->1200: got %d, body %q", code, body)
+		}
+		code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 600, 600, nil, 0))
+		if code != http.StatusConflict {
+			t.Fatalf("add-entries [600, 600) without a receipt: got %d, want 409 (body %q)", code, body)
+		}
+		pending, next, _ = parseMirrorInfo(t, body)
+		if pending != 1200 || next != 600 {
+			t.Errorf("got pending %d and next %d, want 1200 and 600", pending, next)
+		}
+		code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 1200, 1200, nil, 0))
+		if code != http.StatusOK {
+			t.Fatalf("add-entries [600, 1200): got %d, body %q", code, body)
+		}
+		checkMirrorSigs(t, w, log, 1200, body)
+		checkMirrorTree(t, w, log, 1200)
+	})
+}
+
+// failingBackend wraps a Backend and fails uploads to key while fail is true.
+type failingBackend struct {
+	ctlog.Backend
+	key  string
+	fail bool
+}
+
+func (b *failingBackend) Upload(ctx context.Context, key string, data []byte, opts *ctlog.UploadOptions) error {
+	if b.fail && key == b.key {
+		return errors.New("injected upload failure")
+	}
+	return b.Backend.Upload(ctx, key, data, opts)
+}
+
+// TestMirrorPublishFailure verifies that if publishing a committed mirror
+// checkpoint fails, a later add-entries request re-publishes it, even if the
+// pending checkpoint has since moved on.
+func TestMirrorPublishFailure(t *testing.T) {
+	for _, movedOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("movedOn=%v", movedOn), func(t *testing.T) {
+			log := newTestMirrorLog(t, "example.com/testlog")
+			w := newTestMirrorWitness(t, log)
+			backend := &failingBackend{Backend: w.c.Backend,
+				key: "mirror/" + OriginHash(log.origin) + "/checkpoint", fail: true}
+			w.c.Backend = backend
+
+			log.grow(t, 600)
+			code, body := addCheckpoint(t, w, log.addCheckpointBody(t, 0, 600))
+			if code != http.StatusOK {
+				t.Fatalf("add-checkpoint: got %d, body %q", code, body)
+			}
+			code, body = postAddEntries(t, w, log.addEntriesBody(t, 0, 600, 600, nil, 0))
+			if code != http.StatusInternalServerError {
+				t.Fatalf("add-entries with a failing upload: got %d, want 500 (body %q)", code, body)
+			}
+			backend.fail = false
+
+			if movedOn {
+				log.grow(t, 600)
+				code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 600, 1200))
+				if code != http.StatusOK {
+					t.Fatalf("add-checkpoint 600->1200: got %d, body %q", code, body)
+				}
+			}
+			code, body = postAddEntries(t, w, log.addEntriesBody(t, 600, 600, 600, nil, 0))
+			if code != http.StatusOK {
+				t.Fatalf("add-entries [600, 600): got %d, body %q", code, body)
+			}
+			checkMirrorSigs(t, w, log, 600, body)
+			checkMirrorTree(t, w, log, 600)
+		})
+	}
 }
 
 // TestMirrorFreshSignatureTimestamp checks that refreshed cosignatures carry
@@ -989,7 +1049,7 @@ func TestMirrorFreshSignatureTimestamp(t *testing.T) {
 		// The published mirror checkpoint carries the fresh cosignature too.
 		checkpoint, err := w.c.Backend.Fetch(context.Background(), "mirror/"+OriginHash(log.origin)+"/checkpoint")
 		fatalIfErr(t, err)
-		n, err := note.Open(checkpoint, note.VerifierList(w.sm.Verifier()))
+		n, err := note.Open(checkpoint, note.VerifierList(mirrorSigner(w).Verifier()))
 		fatalIfErr(t, err)
 		ts, err := torchwood.CosignatureTimestamp(n.Sigs[0])
 		fatalIfErr(t, err)
@@ -1006,7 +1066,7 @@ func mirrorSigTimestamp(t *testing.T, w *Witness, log *testMirrorLog, size int64
 	text := torchwood.Checkpoint{
 		Origin: log.origin, Tree: tlog.Tree{N: size, Hash: log.treeHash(t, size)},
 	}.String()
-	n, err := note.Open([]byte(text+"\n"+body), note.VerifierList(w.sm.Verifier()))
+	n, err := note.Open([]byte(text+"\n"+body), note.VerifierList(mirrorSigner(w).Verifier()))
 	fatalIfErr(t, err)
 	ts, err := torchwood.CosignatureTimestamp(n.Sigs[0])
 	fatalIfErr(t, err)
@@ -1730,24 +1790,7 @@ func TestMirrorNotMirrored(t *testing.T) {
 	})
 
 	t.Run("witness-only log", func(t *testing.T) {
-		ctx := context.Background()
-		_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
-		fatalIfErr(t, err)
-		mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
-		fatalIfErr(t, err)
-		mirrorKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
-		fatalIfErr(t, err)
-		config := &Config{
-			Name:       "example.com/witness",
-			KeyEd25519: ed25519Key,
-			KeyMLDSA44: mldsaKey,
-			MirrorName: "example.com/mirror",
-			KeyMirror:  mirrorKey,
-			Backend:    newMemBackend(),
-			Lock:       newMemLockBackend(),
-			Log:        slog.New(testLogHandler(t)),
-		}
-		w, err := NewWitness(ctx, config)
+		w, err := NewWitness(context.Background(), newTestConfig(t, true))
 		fatalIfErr(t, err)
 		addTestLogs(t, w, Log{Origin: log.origin, VKey: log.vkey})
 		code, body := postAddEntries(t, w, log.addEntriesBody(t, 0, 0, 0, nil, 0))
@@ -2143,7 +2186,7 @@ func TestMirrorTicketUploadOvertaken(t *testing.T) {
 // logs are added again, like the log lists are pulled at startup.
 func restartWitness(t *testing.T, w *Witness) *Witness {
 	t.Helper()
-	w2, err := NewWitness(context.Background(), w.c)
+	w2, err := NewWitness(context.Background(), restartConfig(t, w.c))
 	fatalIfErr(t, err)
 	all, _ := w.Logs()
 	for _, origin := range all {
@@ -2203,10 +2246,14 @@ func TestMirrorRestartResumeMidTile(t *testing.T) {
 	checkMirrorSigs(t, w, log, 900, body)
 	checkMirrorTree(t, w, log, 900)
 
-	// After a restart, the next entry resets to the mirror checkpoint at 900,
-	// and a client resumes from there. The first package covers [768, 1024)
-	// and must be completed from the backend.
+	// After a restart, the next entry resets to the mirror checkpoint at 900.
+	// The log submits its checkpoint again, and a client resumes from 900. The
+	// first package covers [768, 1024) and must be completed from the backend.
 	w = restartWitness(t, w)
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 1200, 1200))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint for the head: got %d, body %q", code, body)
+	}
 	code, body = postAddEntries(t, w, log.addEntriesBody(t, 900, 1200, 1200, nil, 0))
 	if code != http.StatusOK {
 		t.Fatalf("add-entries [900, 1200) after restart: got %d, body %q", code, body)
@@ -2316,10 +2363,21 @@ func TestMirrorTicketAfterRestart(t *testing.T) {
 		t.Fatalf("add-checkpoint 600->1200: got %d, body %q", code, body)
 	}
 
-	// After a restart, the ticket no longer decrypts, and the next entry reset
-	// to the still-empty mirror checkpoint, so the mirror-info points at the
-	// current pending checkpoint and next entry zero.
+	// After a restart, there is no pending checkpoint until the log submits
+	// its checkpoint again.
 	w = restartWitness(t, w)
+	code, body = postAddEntries(t, w, log.addEntriesBody(t, 512, 600, 600, ticket, 0))
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("add-entries [512, 600) after a restart: got %d, want 422 (body %q)", code, body)
+	}
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 1200, 1200))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint for the head: got %d, body %q", code, body)
+	}
+
+	// The ticket no longer decrypts, and the next entry reset to the
+	// still-empty mirror checkpoint, so the mirror-info points at the current
+	// pending checkpoint and next entry zero.
 	code, body = postAddEntries(t, w, log.addEntriesBody(t, 512, 600, 600, ticket, 0))
 	if code != http.StatusConflict {
 		t.Fatalf("add-entries [512, 600) with stale ticket: got %d, want 409 (body %q)", code, body)

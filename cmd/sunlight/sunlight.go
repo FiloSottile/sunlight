@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -57,8 +58,10 @@ import (
 	"filippo.io/sunlight/internal/heavyhitter"
 	"filippo.io/sunlight/internal/keylog"
 	"filippo.io/sunlight/internal/reused"
+	"filippo.io/sunlight/internal/signer"
 	"filippo.io/sunlight/internal/stdlog"
 	"filippo.io/sunlight/internal/witness"
+	"filippo.io/torchwood"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -1041,6 +1044,22 @@ func main() {
 			fatalError(logger, "neither S3Bucket nor LocalDirectory are set, one must be used")
 		}
 
+		if c.Witness.SubmissionPrefix == "" {
+			c.Witness.SubmissionPrefix = "https://" + c.Witness.Name
+		}
+		c.Witness.SubmissionPrefix = strings.TrimSuffix(c.Witness.SubmissionPrefix, "/")
+		prefix, err := url.Parse(c.Witness.SubmissionPrefix)
+		if err != nil {
+			fatalError(logger, "failed to parse SubmissionPrefix", "err", err)
+		}
+		if prefix.Scheme != "https" {
+			fatalError(logger, "SubmissionPrefix must be an https URL",
+				"prefix", c.Witness.SubmissionPrefix)
+		}
+		if prefix.Host == "" {
+			fatalError(logger, "SubmissionPrefix must have a host",
+				"prefix", c.Witness.SubmissionPrefix)
+		}
 		seed, err := os.ReadFile(c.Witness.Secret)
 		if err != nil {
 			fatalError(logger, "failed to load witness seed", "err", err)
@@ -1085,16 +1104,35 @@ func main() {
 			}
 		}
 
-		w, err := witness.NewWitness(ctx, &witness.Config{
-			Name:       c.Witness.Name,
-			MirrorName: c.Witness.MirrorName,
-			KeyEd25519: wk,
-			KeyMLDSA44: mk,
-			KeyMirror:  mirrorKey,
-			Backend:    b,
-			Lock:       db,
-			Log:        logger,
-		})
+		// Key both the signer view and the witness state by the submission prefix.
+		sgn := signer.NewSoftware(db)
+		view, err := sgn.View(c.Witness.SubmissionPrefix)
+		if err != nil {
+			fatalError(logger, "failed to open witness view", "err", err)
+		}
+		newKey := func(name string, key crypto.Signer) signer.Key {
+			cs, err := torchwood.NewCosignatureSigner(name, key)
+			if err != nil {
+				fatalError(logger, "failed to create cosigner", "name", name, "err", err)
+			}
+			k, err := sgn.Key(ctx, view, cs, false)
+			if err != nil {
+				fatalError(logger, "failed to load cosigner key", "name", name, "err", err)
+			}
+			return k
+		}
+		wc := &witness.Config{
+			ID:          c.Witness.SubmissionPrefix,
+			View:        view,
+			WitnessKeys: []signer.Key{newKey(c.Witness.Name, wk), newKey(c.Witness.Name, mk)},
+			Backend:     b,
+			Lock:        db,
+			Log:         logger,
+		}
+		if mirrorKey != nil {
+			wc.MirrorKey = newKey(c.Witness.MirrorName, mirrorKey)
+		}
+		w, err := witness.NewWitness(ctx, wc)
 		if err != nil {
 			fatalError(logger, "failed to create witness", "err", err)
 		}
@@ -1162,22 +1200,6 @@ func main() {
 			}
 		})
 
-		if c.Witness.SubmissionPrefix == "" {
-			c.Witness.SubmissionPrefix = "https://" + c.Witness.Name
-		}
-		c.Witness.SubmissionPrefix = strings.TrimSuffix(c.Witness.SubmissionPrefix, "/")
-		prefix, err := url.Parse(c.Witness.SubmissionPrefix)
-		if err != nil {
-			fatalError(logger, "failed to parse SubmissionPrefix", "err", err)
-		}
-		if prefix.Scheme != "https" {
-			fatalError(logger, "SubmissionPrefix must be an https URL",
-				"prefix", c.Witness.SubmissionPrefix)
-		}
-		if prefix.Host == "" {
-			fatalError(logger, "SubmissionPrefix must have a host",
-				"prefix", c.Witness.SubmissionPrefix)
-		}
 		mux.Handle(prefix.Host+prefix.Path+"/", http.StripPrefix(prefix.Path, w.Handler()))
 		mux.Handle(prefix.Host+prefix.Path+"/{$}", homeHandler)
 		mux.Handle(prefix.Host+"/health", healthHandler)
@@ -1191,12 +1213,11 @@ func main() {
 		c.Witness.MonitoringPrefix = strings.TrimSuffix(c.Witness.MonitoringPrefix, "/")
 
 		info, _ := debug.ReadBuildInfo()
-		mirrorVKey, _ := w.MirrorVerifierKey()
 		wi := witnessInfo{
 			Name:             c.Witness.Name,
 			SubmissionPrefix: c.Witness.SubmissionPrefix + "/",
 			MonitoringPrefix: c.Witness.MonitoringPrefix + "/",
-			VerifierKeys:     w.VerifierKeys(),
+			VerifierKeys:     []string{wc.WitnessKeys[0].Verifier().String(), wc.WitnessKeys[1].Verifier().String()},
 			LogLists:         c.Witness.LogLists,
 		}
 		if id, ok := strings.CutPrefix(c.Witness.Name, "oid/1.3.6.1.4.1."); ok {
@@ -1241,7 +1262,7 @@ func main() {
 				Name:             c.Witness.MirrorName,
 				SubmissionPrefix: c.Witness.SubmissionPrefix + "/",
 				MonitoringPrefix: c.Witness.MonitoringPrefix + "/mirror/",
-				VerifierKeys:     []string{mirrorVKey},
+				VerifierKeys:     []string{wc.MirrorKey.Verifier().String()},
 				LogLists:         c.Witness.MirrorLogLists,
 				PublicKeyDER:     pkix,
 				PublicKeyBase64:  base64.StdEncoding.EncodeToString(pkix),
