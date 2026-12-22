@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,6 +32,25 @@ import (
 	"golang.org/x/mod/sumdb/tlog"
 	"gopkg.in/yaml.v3"
 )
+
+type WitnessConfig struct {
+	// SubmissionPrefix is the witness submission prefix URL. Its host and path
+	// form the "witness" label in metrics and logs, matching Sunlight.
+	SubmissionPrefix string
+
+	// Name is the cosigner name from the deprecated Witness config, where
+	// SubmissionPrefix defaults to "https://" + Name.
+	Name string
+
+	// LocalDirectory is the path to a local directory where the witness
+	// will store its public data.
+	LocalDirectory string
+
+	MirrorCosigners []struct {
+		// Path is the subdirectory holding this cosigner's checkpoints.
+		Path string
+	}
+}
 
 type LogConfig struct {
 	// ShortName is the short name for the log, used as a metrics and logs label.
@@ -53,15 +74,18 @@ func main() {
 		fatalError(logger, "failed to read config file", "err", err)
 	}
 	var c struct {
-		Logs    []LogConfig
-		Witness struct {
-			// LocalDirectory is the path to a local directory where the witness
-			// will store its public data.
-			LocalDirectory string
-		}
+		Logs      []LogConfig
+		Witnesses []WitnessConfig
+		// Witness is the deprecated Sunlight v0.12.0 config (single mirror
+		// cosigner at the default Path).
+		Witness WitnessConfig
 	}
 	if err := yaml.Unmarshal(yml, &c); err != nil {
 		fatalError(logger, "failed to parse config file", "err", err)
+	}
+
+	if c.Witness.LocalDirectory != "" {
+		c.Witnesses = append(c.Witnesses, c.Witness)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -106,8 +130,23 @@ func main() {
 		root.Close()
 	}
 
-	if c.Witness.LocalDirectory != "" {
-		dir, err := os.ReadDir(filepath.Join(c.Witness.LocalDirectory, "mirror"))
+	for _, wc := range c.Witnesses {
+		if wc.LocalDirectory == "" {
+			continue
+		}
+		// Mirror cosigners store checkpoints under their Path, while tiles
+		// always live under "mirror".
+		paths := []string{"mirror"}
+		if len(wc.MirrorCosigners) > 0 {
+			paths = nil
+			for _, mc := range wc.MirrorCosigners {
+				if mc.Path == "" {
+					fatalError(logger, "missing Path for mirror cosigner")
+				}
+				paths = append(paths, mc.Path)
+			}
+		}
+		dir, err := os.ReadDir(filepath.Join(wc.LocalDirectory, "mirror"))
 		if os.IsNotExist(err) {
 			logger.DebugContext(ctx, "witness mirror directory does not exist, skipping")
 		} else if err != nil {
@@ -118,32 +157,30 @@ func main() {
 				continue
 			}
 			logger := slog.New(stdlog.Handler.WithAttrs([]slog.Attr{
+				slog.String("witness", witnessLabel(wc)),
 				slog.String("log", entry.Name()),
 			}))
-			st := &logStats{log: entry.Name(), failed: true}
+			st := &logStats{log: entry.Name(), witness: witnessLabel(wc), failed: true}
 
-			root, err := os.OpenRoot(filepath.Join(c.Witness.LocalDirectory, "mirror", entry.Name()))
-			if err != nil {
-				stats = append(stats, st)
-				logger.Error("failed to open witness mirror directory", "err", err)
-				exitCode = 1
-				continue
-			}
-
-			size, err := mirroredLogSize(root, entry.Name())
+			// Keep partial tiles needed by the smallest mirror cosigner checkpoint.
+			size, err := mirroredLogSize(wc.LocalDirectory, paths, entry.Name())
 			if errors.Is(err, fs.ErrNotExist) {
-				root.Close()
 				logger.DebugContext(ctx, "mirror checkpoint does not exist yet, skipping")
 				continue
 			}
 			stats = append(stats, st)
 			if err != nil {
-				root.Close()
 				logger.Error("failed to get mirrored log size", "err", err)
 				exitCode = 1
 				continue
 			}
 
+			root, err := os.OpenRoot(filepath.Join(wc.LocalDirectory, "mirror", entry.Name()))
+			if err != nil {
+				logger.Error("failed to open witness mirror directory", "err", err)
+				exitCode = 1
+				continue
+			}
 			if err := cleanLog(ctx, logger, root, size, torchwood.ParseTilePath, st); err != nil {
 				logger.Error("failed to clean mirrored log", "err", err)
 				exitCode = 1
@@ -169,9 +206,25 @@ func main() {
 	os.Exit(exitCode)
 }
 
-// logStats is what a run removed from one log, and how long it took.
+// witnessLabel returns the host and path from wc's submission prefix, falling
+// back to LocalDirectory if the prefix is missing or invalid.
+func witnessLabel(wc WitnessConfig) string {
+	prefix := wc.SubmissionPrefix
+	if prefix == "" && wc.Name != "" {
+		prefix = "https://" + wc.Name
+	}
+	u, err := url.Parse(strings.TrimSuffix(prefix, "/"))
+	if err != nil || u.Host == "" {
+		return wc.LocalDirectory
+	}
+	return u.Host + u.Path
+}
+
+// logStats records what a run removed from one log and how long it took.
+// witness is empty for CT logs and set to witnessLabel for mirrored logs.
 type logStats struct {
 	log     string
+	witness string
 	files   int64
 	dirs    int64
 	bytes   int64
@@ -216,7 +269,8 @@ func writeMetrics(path string, stats []*logStats) error {
 	gauge := func(name, help string, value func(*logStats) any) {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
 		for _, st := range stats {
-			fmt.Fprintf(&b, "%s{log=\"%s\"} %v\n", name, labelEscaper.Replace(st.log), value(st))
+			fmt.Fprintf(&b, "%s{log=\"%s\",witness=\"%s\"} %v\n", name,
+				labelEscaper.Replace(st.log), labelEscaper.Replace(st.witness), value(st))
 		}
 	}
 	gauge("partial_aftersun_removed_files", "Partial tile files removed in the last run.",
@@ -429,23 +483,29 @@ func logSize(root *os.Root) (int64, error) {
 	return checkpoint.N, nil
 }
 
-func mirroredLogSize(root *os.Root, originHash string) (int64, error) {
-	signedCheckpoint, err := fs.ReadFile(root.FS(), "checkpoint")
-	if err != nil {
-		return 0, fmt.Errorf("failed to read checkpoint: %w", err)
+// mirroredLogSize returns the minimum checkpoint size across all mirror
+// cosigner paths for originHash.
+func mirroredLogSize(dir string, paths []string, originHash string) (int64, error) {
+	var size int64 = math.MaxInt64
+	for _, p := range paths {
+		signedCheckpoint, err := os.ReadFile(filepath.Join(dir, p, originHash, "checkpoint"))
+		if err != nil {
+			return 0, fmt.Errorf("failed to read checkpoint: %w", err)
+		}
+		sep := bytes.Index(signedCheckpoint, []byte("\n\n"))
+		if sep == -1 {
+			return 0, fmt.Errorf("invalid checkpoint format")
+		}
+		checkpoint, err := torchwood.ParseCheckpoint(string(signedCheckpoint[:sep+1]))
+		if err != nil {
+			return 0, fmt.Errorf("failed to parse checkpoint: %w", err)
+		}
+		if exp := witness.OriginHash(checkpoint.Origin); exp != originHash {
+			return 0, fmt.Errorf("origin hash mismatch: %q != %q", exp, originHash)
+		}
+		size = min(size, checkpoint.N)
 	}
-	sep := bytes.Index(signedCheckpoint, []byte("\n\n"))
-	if sep == -1 {
-		return 0, fmt.Errorf("invalid checkpoint format")
-	}
-	checkpoint, err := torchwood.ParseCheckpoint(string(signedCheckpoint[:sep+1]))
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse checkpoint: %w", err)
-	}
-	if exp := witness.OriginHash(checkpoint.Origin); exp != originHash {
-		return 0, fmt.Errorf("origin hash mismatch: %q != %q", exp, originHash)
-	}
-	return checkpoint.N, nil
+	return size, nil
 }
 
 func fatalError(logger *slog.Logger, msg string, args ...any) {

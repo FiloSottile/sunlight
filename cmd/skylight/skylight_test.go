@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -321,9 +322,9 @@ func TestWitnessHealth(t *testing.T) {
 		writeVerifierKeys(t, filepath.Join(witnessDir, "witness.v0.json"), witnessSigner.Verifier().String())
 		writeVerifierKeys(t, filepath.Join(mirrorDir, "mirror.v0.json"), mirrorSigner.Verifier().String())
 		wh := witnessHealth{
-			root:        openRoot(t, mirrorDir),
-			pendingRoot: openRoot(t, witnessDir),
-			mirror:      true,
+			root:    openRoot(t, witnessDir),
+			mirror:  "mirror",
+			pending: true,
 		}
 		load(t, &wh)
 		return wh, mirrorDir
@@ -438,13 +439,56 @@ func TestWitnessHealth(t *testing.T) {
 		writeMirrorTree(t, mirrorDir, origin, witness.OriginHash(origin), 300, mirrorSigner)
 		writeVerifierKeys(t, filepath.Join(mirrorDir, "mirror.v0.json"), mirrorSigner.Verifier().String())
 		wh := witnessHealth{
-			root:        openRoot(t, mirrorDir),
-			pendingRoot: openRoot(t, witnessDir),
-			mirror:      true,
+			root:    openRoot(t, witnessDir),
+			mirror:  "mirror",
+			pending: true,
 		}
 		if err := wh.loadVerifiers(); err == nil ||
 			!strings.Contains(err.Error(), "witness.v0.json") {
 			t.Fatalf("loadVerifiers() error = %v, want a witness.v0.json read failure", err)
+		}
+	})
+
+	t.Run("mirror without a witness", func(t *testing.T) {
+		dir := t.TempDir()
+		hash := witness.OriginHash(origin)
+		writeMirrorTree(t, filepath.Join(dir, "mirror"), origin, hash, 300, mirrorSigner)
+		writeVerifierKeys(t, filepath.Join(dir, "mirror", "mirror.v0.json"), mirrorSigner.Verifier().String())
+		wh := witnessHealth{root: openRoot(t, dir), mirror: "mirror"}
+		load(t, &wh)
+		if got, err := wh.check(context.Background(), hash); err != nil || got != origin {
+			t.Fatalf("check() = %q, %v, want %q", got, err, origin)
+		}
+	})
+
+	t.Run("mirror cosigner path", func(t *testing.T) {
+		dir := t.TempDir()
+		hash := witness.OriginHash(origin)
+		writeMirrorTree(t, filepath.Join(dir, "mirror"), origin, hash, 300, mirrorSigner)
+		if err := os.MkdirAll(filepath.Join(dir, "cosigner", hash), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, "mirror", hash, "checkpoint"),
+			filepath.Join(dir, "cosigner", hash, "checkpoint")); err != nil {
+			t.Fatal(err)
+		}
+		writeVerifierKeys(t, filepath.Join(dir, "cosigner", "mirror.v0.json"), mirrorSigner.Verifier().String())
+		wh := witnessHealth{root: openRoot(t, dir), mirror: "cosigner"}
+		load(t, &wh)
+		if got, err := wh.hashes(); err != nil || !slices.Equal(got, []string{hash}) {
+			t.Fatalf("hashes() = %v, %v, want [%s]", got, err, hash)
+		}
+		if got, err := wh.check(context.Background(), hash); err != nil || got != origin {
+			t.Fatalf("check() = %q, %v, want %q", got, err, origin)
+		}
+
+		// Tiles are read from the shared "mirror" directory, not the cosigner path.
+		if err := os.RemoveAll(filepath.Join(dir, "mirror", hash, "tile")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wh.check(context.Background(), hash); err == nil ||
+			!strings.Contains(err.Error(), "right-edge tiles") {
+			t.Fatalf("check() error = %v, want a right-edge tiles failure", err)
 		}
 	})
 

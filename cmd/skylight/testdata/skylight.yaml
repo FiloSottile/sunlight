@@ -8,6 +8,10 @@ witnesses:
     localdirectory: testdata/witness
   - monitoringprefix: https://witness2.example.org
     localdirectory: testdata/witness2
+  - localdirectory: testdata/witness3
+    mirrorcosigners:
+      - monitoringprefix: https://mirror3.example.org
+        path: cosigner
 logs:
   - shortname: rome2026h1
     monitoringprefix: https://rome2026h1.example.org

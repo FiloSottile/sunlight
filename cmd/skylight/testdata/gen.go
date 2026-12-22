@@ -276,6 +276,36 @@ func main() {
 	}
 	write("witness2/"+witnessed2+"/checkpoint", checkpoint2)
 
+	// Mirror-only witness whose cosigner keeps checkpoints and mirror.v0.json
+	// in "cosigner" while sharing tiles under "mirror".
+	mirror3Cosigner := newCosigner("mirror3.example.org", "skylight test mirror3 key")
+	mirror3V0, err := json.MarshalIndent(map[string]any{
+		"name":           "mirror3.example.org",
+		"submission_url": "https://mirror3-submit.example.org/",
+		"monitoring_url": "https://mirror3.example.org/",
+		"verifier_keys":  []string{mirror3Cosigner.Verifier().String()},
+	}, "", "    ")
+	if err != nil {
+		log.Fatal(err)
+	}
+	write("witness3/cosigner/mirror.v0.json", append(mirror3V0, '\n'))
+	for _, tile := range tlog.NewTiles(torchwood.TileHeight, 0, treeSize) {
+		data, err := tlog.ReadTileData(tile, hr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		write("witness3/mirror/"+witnessed+"/"+torchwood.TilePath(tile), data)
+	}
+	mirror3Checkpoint, err := note.Sign(&note.Note{Text: torchwood.Checkpoint{
+		Origin: origin,
+		Tree:   tlog.Tree{N: treeSize, Hash: mirrorTreeHash},
+	}.String()}, mirror3Cosigner)
+	if err != nil {
+		log.Fatal(err)
+	}
+	write("witness3/cosigner/"+witnessed+"/checkpoint", mirror3Checkpoint)
+	write("witness3/mirror/"+witnessed+"/checkpoint", []byte("decoy, must never be served\n"))
+
 	fmt.Printf("origin hash: %s\n", witnessed)
 	fmt.Printf("origin2 hash: %s\n", witnessed2)
 	fmt.Printf("issuer hash: %s\n", hex.EncodeToString(issuerHash[:]))

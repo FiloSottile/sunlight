@@ -1,0 +1,8 @@
+{
+    "monitoring_url": "https://mirror3.example.org/",
+    "name": "mirror3.example.org",
+    "submission_url": "https://mirror3-submit.example.org/",
+    "verifier_keys": [
+        "mirror3.example.org+f886ea7b+BIx/mnFLTc2LNEJK+y3olrgxqV3YvVyqjAuALsv0sDaW"
+    ]
+}

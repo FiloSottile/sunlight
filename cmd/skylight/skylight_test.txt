@@ -274,6 +274,38 @@ body contains — witness2.example.org
 GET https://witness2.example.org/000de184301123b9278c086a7d9f68c9577e83872224c197058fd90784ea9706/checkpoint
 code == 404
 
+# Mirror-only witness with a cosigner using a custom monitoring prefix and path.
+# Checkpoints come from the cosigner directory while tiles come from "mirror"
+# (the checkpoint in "mirror" is a decoy).
+
+GET https://mirror3.example.org/000de184301123b9278c086a7d9f68c9577e83872224c197058fd90784ea9706/checkpoint
+header content-type == text/plain; charset=utf-8
+header cache-control == no-store
+body contains rome2026h1.example.org
+body contains — mirror3.example.org
+body !contains decoy
+
+GET https://mirror3.example.org/000de184301123b9278c086a7d9f68c9577e83872224c197058fd90784ea9706/tile/0/000
+header content-type == application/octet-stream
+
+GET https://mirror3.example.org/000de184301123b9278c086a7d9f68c9577e83872224c197058fd90784ea9706/tile/0/001.p/44
+header content-type == application/octet-stream
+
+GET https://mirror3.example.org/mirror.v0.json
+header content-type == application/json
+header access-control-allow-origin == *
+body contains mirror3.example.org+
+
+# On-disk subdirectories are not exposed under the monitoring prefix.
+GET https://mirror3.example.org/cosigner/000de184301123b9278c086a7d9f68c9577e83872224c197058fd90784ea9706/checkpoint
+code == 404
+
+GET https://mirror3.example.org/mirror/000de184301123b9278c086a7d9f68c9577e83872224c197058fd90784ea9706/checkpoint
+code == 404
+
+GET https://mirror3.example.org/cosigner/mirror.v0.json
+code == 404
+
 GET https://witness.example.org/88ad7a28caeb0b2aa890fdf0304c2fcaf59fca2ee140134ff8c1300bac493482/checkpoint
 code == 404
 
@@ -311,9 +343,10 @@ GET https://skylight.example.org/
 redirect == https://rome.example.org
 code == 302
 
-# The served witness and mirror checkpoints are verified against the
-# witness.v0.json and mirror/mirror.v0.json verifier keys, and the mirror
-# right-edge tiles against the mirror checkpoint.
+# Served witness and mirror checkpoints are verified against witness.v0.json
+# and mirror.v0.json, and mirror right-edge tiles against the mirror checkpoint.
+# rome2026h1 appears twice as a mirror (once for witness, once for the
+# mirror-only witness3).
 GET https://skylight.example.org/health
 header content-type == text/plain; charset=utf-8
 header x-content-type-options == nosniff
@@ -322,6 +355,7 @@ body contains rome2026h2: OK (read-only)
 body contains milan2026h1: OK (read-only)
 body contains witness rome2026h1.example.org: OK
 body contains mirror rome2026h1.example.org: OK
+body ~ (?s)mirror rome2026h1\.example\.org: OK.*mirror rome2026h1\.example\.org: OK
 body contains witness milan2026h1.example.org: OK
 body !contains (ignored)
 

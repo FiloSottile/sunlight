@@ -13,9 +13,8 @@
 // Metrics are exposed publicly at /metrics, and logs are written to stderr in
 // human-readable format, and to stdout in JSON format. /health reports the
 // health of all logs, returning 500 if any non-staging log is stale; it also
-// verifies the served checkpoints of every witness against the verifier keys
-// in its witness.v0.json file, and the mirror checkpoints and right-edge tiles
-// of every witness with a mirror subdirectory against mirror/mirror.v0.json.
+// verifies each witness's served checkpoints against witness.v0.json, and each
+// mirror cosigner's checkpoints and right-edge tiles against its mirror.v0.json.
 //
 // A private HTTP debug server is also started on a random port on localhost. It
 // serves the net/http/pprof endpoints, the [heavyhitter] endpoints, the
@@ -24,6 +23,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -42,6 +42,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -117,23 +118,42 @@ type Config struct {
 }
 
 type WitnessConfig struct {
-	// MonitoringPrefix is the full URL of the c2sp.org/tlog-witness monitoring
-	// prefix of the witness.
+	// MonitoringPrefix is the full URL of the witness's c2sp.org/tlog-witness
+	// monitoring prefix. Optional for mirror-only witnesses.
 	//
 	// The HTTP server will serve the witness at this URL, and if ACME is
 	// enabled, Skylight will obtain a certificate for the host of this URL.
-	//
-	// If the witness operates as a mirror, the c2sp.org/tlog-mirror monitoring
-	// prefix will be "{MonitoringPrefix}/mirror/".
 	MonitoringPrefix string
 
+	// MirrorCosigners configures the witness's c2sp.org/tlog-mirror cosigners.
+	//
+	// When empty and MonitoringPrefix is set, Skylight falls back to the
+	// Sunlight v0.12.0 layout: if LocalDirectory contains a "mirror"
+	// subdirectory, it is served at "{MonitoringPrefix}/mirror/".
+	MirrorCosigners []MirrorCosignerConfig
+
 	// LocalDirectory is the path to a local directory where the witness stores
-	// its data. If the witness operates as a mirror, must contain a "mirror"
-	// subdirectory.
+	// its data.
 	LocalDirectory string
 
 	// Staging indicates that this witness should not make /health fail.
 	Staging bool
+}
+
+type MirrorCosignerConfig struct {
+	// MonitoringPrefix is the full URL of this cosigner's c2sp.org/tlog-mirror
+	// monitoring prefix.
+	//
+	// The HTTP server serves the mirror at this URL, and if ACME is enabled,
+	// Skylight obtains a certificate for its host.
+	MonitoringPrefix string
+
+	// Path is the subdirectory of LocalDirectory holding this cosigner's
+	// checkpoints and mirror.v0.json, matching MirrorCosignerConfig.Path in
+	// Sunlight. Required; must be a single path element.
+	//
+	// Tiles are always served from the shared "mirror" subdirectory.
+	Path string
 }
 
 type LogConfig struct {
@@ -326,8 +346,7 @@ func unlimitedHandlerFromContext(ctx context.Context) http.Handler {
 }
 
 // filePrefixContextKey carries the on-disk path prefix ("/{origin}" or
-// "/mirror/{origin}") that the witness file handler puts back in front of the
-// request path after it was stripped for logMux routing.
+// "/{dir}/{origin}") restored by the witness file handler after logMux routing.
 type filePrefixContextKey struct{}
 
 func filePrefixFromContext(ctx context.Context) string {
@@ -773,15 +792,11 @@ func main() {
 	var witnessChecks []witnessHealth
 	for _, wc := range c.Witnesses {
 		logger := slog.New(stdlog.Handler.WithAttrs([]slog.Attr{
-			slog.String("witness", wc.MonitoringPrefix),
+			slog.String("witness", cmp.Or(wc.MonitoringPrefix, wc.LocalDirectory)),
 		}))
-
-		prefix, err := parsePrefix(wc.MonitoringPrefix)
-		if err != nil {
-			fatalError(logger, "invalid witness MonitoringPrefix", "err", err)
+		if wc.MonitoringPrefix == "" && len(wc.MirrorCosigners) == 0 {
+			fatalError(logger, "neither MonitoringPrefix nor MirrorCosigners are set, one must be used")
 		}
-
-		acmeHosts = append(acmeHosts, prefix.Hostname())
 
 		root, err := os.OpenRoot(wc.LocalDirectory)
 		if err != nil {
@@ -836,55 +851,99 @@ func main() {
 			return origin
 		}
 
-		patternPrefix := "GET " + prefix.Host + prefix.Path
-		if c.HomeRedirect != "" {
-			mux.Handle(patternPrefix+"/{$}", homeRedirect)
-			mux.Handle(patternPrefix+"/mirror/{$}", homeRedirect)
-		}
-		mux.HandleFunc(patternPrefix+"/{origin}/", func(w http.ResponseWriter, r *http.Request) {
-			origin := r.PathValue("origin")
-			r = r.WithContext(context.WithValue(r.Context(), originContextKey{}, cappedOrigin(origin, "")))
-			r = r.WithContext(context.WithValue(r.Context(), filePrefixContextKey{}, "/"+origin))
-			r = r.WithContext(context.WithValue(r.Context(), rateLimitedHandlerContextKey{}, rateLimitedHandler))
-			r = r.WithContext(context.WithValue(r.Context(), unlimitedHandlerContextKey{}, unlimitedHandler))
-			// We need to strip the origin from the path because logMux anchors
-			// at root. It will be put back before the FileServer Handler.
-			http.StripPrefix(prefix.Path+"/"+origin, logMux).ServeHTTP(w, r)
-		})
-		mux.HandleFunc(patternPrefix+"/mirror/{origin}/", func(w http.ResponseWriter, r *http.Request) {
-			origin := r.PathValue("origin")
-			r = r.WithContext(context.WithValue(r.Context(), originContextKey{}, cappedOrigin(origin, "mirror/")))
-			r = r.WithContext(context.WithValue(r.Context(), filePrefixContextKey{}, "/mirror/"+origin))
-			r = r.WithContext(context.WithValue(r.Context(), rateLimitedHandlerContextKey{}, rateLimitedHandler))
-			r = r.WithContext(context.WithValue(r.Context(), unlimitedHandlerContextKey{}, unlimitedHandler))
-			http.StripPrefix(prefix.Path+"/mirror/"+origin, logMux).ServeHTTP(w, r)
-		})
-		mux.HandleFunc(patternPrefix+"/witness.v0.json", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Content-Type", "application/json")
-			r = r.WithContext(context.WithValue(r.Context(), kindContextKey{}, "witness.v0.json"))
-			http.StripPrefix(prefix.Path, unlimitedHandler).ServeHTTP(w, r)
-		})
-		mux.HandleFunc(patternPrefix+"/mirror/mirror.v0.json", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Content-Type", "application/json")
-			r = r.WithContext(context.WithValue(r.Context(), kindContextKey{}, "mirror.v0.json"))
-			http.StripPrefix(prefix.Path, unlimitedHandler).ServeHTTP(w, r)
-		})
+		if wc.MonitoringPrefix != "" {
+			prefix, err := parsePrefix(wc.MonitoringPrefix)
+			if err != nil {
+				fatalError(logger, "invalid witness MonitoringPrefix", "err", err)
+			}
+			acmeHosts = append(acmeHosts, prefix.Hostname())
 
-		witnessChecks = append(witnessChecks, witnessHealth{
-			root:    root,
-			staging: wc.Staging,
-		})
-		if mirrorRoot, err := root.OpenRoot("mirror"); err == nil {
-			witnessChecks = append(witnessChecks, witnessHealth{
-				root:        mirrorRoot,
-				pendingRoot: root,
-				mirror:      true,
-				staging:     wc.Staging,
+			patternPrefix := "GET " + prefix.Host + prefix.Path
+			if c.HomeRedirect != "" {
+				mux.Handle(patternPrefix+"/{$}", homeRedirect)
+			}
+			mux.HandleFunc(patternPrefix+"/{origin}/", func(w http.ResponseWriter, r *http.Request) {
+				origin := r.PathValue("origin")
+				r = r.WithContext(context.WithValue(r.Context(), originContextKey{}, cappedOrigin(origin, "")))
+				r = r.WithContext(context.WithValue(r.Context(), filePrefixContextKey{}, "/"+origin))
+				r = r.WithContext(context.WithValue(r.Context(), rateLimitedHandlerContextKey{}, rateLimitedHandler))
+				r = r.WithContext(context.WithValue(r.Context(), unlimitedHandlerContextKey{}, unlimitedHandler))
+				// We need to strip the origin from the path because logMux anchors
+				// at root. It will be put back before the FileServer Handler.
+				http.StripPrefix(prefix.Path+"/"+origin, logMux).ServeHTTP(w, r)
 			})
-		} else if !errors.Is(err, os.ErrNotExist) {
-			fatalError(logger, "failed to open witness mirror directory", "err", err)
+			mux.HandleFunc(patternPrefix+"/witness.v0.json", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+				w.Header().Set("Content-Type", "application/json")
+				r = r.WithContext(context.WithValue(r.Context(), kindContextKey{}, "witness.v0.json"))
+				http.StripPrefix(prefix.Path, unlimitedHandler).ServeHTTP(w, r)
+			})
+
+			witnessChecks = append(witnessChecks, witnessHealth{
+				root:    root,
+				staging: wc.Staging,
+			})
+		}
+
+		mirrorCosigners := wc.MirrorCosigners
+		checkMirrors := true
+		if len(mirrorCosigners) == 0 {
+			mirrorCosigners = []MirrorCosignerConfig{{
+				MonitoringPrefix: strings.TrimSuffix(wc.MonitoringPrefix, "/") + "/mirror",
+				Path:             "mirror",
+			}}
+			// A legacy v0.12.0 witness might not have mirroring enabled, so
+			// only health-check the mirror if the "mirror" directory exists.
+			if _, err := root.Stat("mirror"); errors.Is(err, os.ErrNotExist) {
+				checkMirrors = false
+			} else if err != nil {
+				fatalError(logger, "failed to open witness mirror directory", "err", err)
+			}
+		}
+		for _, mc := range mirrorCosigners {
+			prefix, err := parsePrefix(mc.MonitoringPrefix)
+			if err != nil {
+				fatalError(logger, "invalid mirror cosigner MonitoringPrefix", "err", err)
+			}
+			acmeHosts = append(acmeHosts, prefix.Hostname())
+			mirrorPath := mc.Path
+			if mirrorPath == "" || strings.Contains(mirrorPath, "/") || mirrorPath == "." || mirrorPath == ".." {
+				fatalError(logger, "mirror cosigner Path must be a single path element", "path", mc.Path)
+			}
+
+			patternPrefix := "GET " + prefix.Host + prefix.Path
+			if c.HomeRedirect != "" {
+				mux.Handle(patternPrefix+"/{$}", homeRedirect)
+			}
+			mux.HandleFunc(patternPrefix+"/{origin}/", func(w http.ResponseWriter, r *http.Request) {
+				origin := r.PathValue("origin")
+				// Checkpoints are per-cosigner; tiles are shared under "mirror".
+				dir := "mirror"
+				if r.URL.Path == prefix.Path+"/"+origin+"/checkpoint" {
+					dir = mirrorPath
+				}
+				r = r.WithContext(context.WithValue(r.Context(), originContextKey{}, cappedOrigin(origin, mirrorPath+"/")))
+				r = r.WithContext(context.WithValue(r.Context(), filePrefixContextKey{}, "/"+dir+"/"+origin))
+				r = r.WithContext(context.WithValue(r.Context(), rateLimitedHandlerContextKey{}, rateLimitedHandler))
+				r = r.WithContext(context.WithValue(r.Context(), unlimitedHandlerContextKey{}, unlimitedHandler))
+				http.StripPrefix(prefix.Path+"/"+origin, logMux).ServeHTTP(w, r)
+			})
+			mux.HandleFunc(patternPrefix+"/mirror.v0.json", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+				w.Header().Set("Content-Type", "application/json")
+				r = r.WithContext(context.WithValue(r.Context(), kindContextKey{}, "mirror.v0.json"))
+				r = r.WithContext(context.WithValue(r.Context(), filePrefixContextKey{}, "/"+mirrorPath))
+				http.StripPrefix(prefix.Path, unlimitedHandler).ServeHTTP(w, r)
+			})
+
+			if checkMirrors {
+				witnessChecks = append(witnessChecks, witnessHealth{
+					root:    root,
+					mirror:  mirrorPath,
+					pending: wc.MonitoringPrefix != "",
+					staging: wc.Staging,
+				})
+			}
 		}
 	}
 
@@ -942,7 +1001,7 @@ func main() {
 
 		for _, wh := range witnessChecks {
 			kind := "witness"
-			if wh.mirror {
+			if wh.mirror != "" {
 				kind = "mirror"
 			}
 			err := wh.loadVerifiers()
@@ -1181,12 +1240,15 @@ func checkLog(root *os.Root) error {
 }
 
 type witnessHealth struct {
-	root    *os.Root
+	root    *os.Root // witness LocalDirectory
 	staging bool
 
-	// mirror, pendingRoot and witnessVerifier are only set for a mirror.
-	mirror      bool
-	pendingRoot *os.Root
+	// mirror is the mirror cosigner's Path subdirectory, or "" for witness checks.
+	mirror string
+
+	// pending indicates that witness cosigners also publish pending checkpoints
+	// under root, which the mirror must not get ahead of.
+	pending bool
 
 	// verifier and witnessVerifier are populated by loadVerifiers.
 	verifier        note.Verifiers
@@ -1197,17 +1259,17 @@ type witnessHealth struct {
 // mirror, mirror.v0.json) file.
 func (wh *witnessHealth) loadVerifiers() error {
 	name := "witness.v0.json"
-	if wh.mirror {
-		name = "mirror.v0.json"
+	if wh.mirror != "" {
+		name = wh.mirror + "/mirror.v0.json"
 	}
 	v, err := parseVerifiers(wh.root, name)
 	if err != nil {
 		return err
 	}
 	wh.verifier = v
-	if wh.mirror {
+	if wh.pending {
 		// The pending checkpoints are signed by the witness cosigner.
-		wv, err := parseVerifiers(wh.pendingRoot, "witness.v0.json")
+		wv, err := parseVerifiers(wh.root, "witness.v0.json")
 		if err != nil {
 			return err
 		}
@@ -1247,7 +1309,7 @@ func parseVerifiers(root *os.Root, name string) (note.Verifiers, error) {
 // identifying a log. Non-hash entries (such as the "mirror" subdirectory of a
 // mirror witness) are skipped.
 func (wh witnessHealth) hashes() ([]string, error) {
-	entries, err := fs.ReadDir(wh.root.FS(), ".")
+	entries, err := fs.ReadDir(wh.root.FS(), cmp.Or(wh.mirror, "."))
 	if err != nil {
 		return nil, fmt.Errorf("failed to enumerate logs: %w", err)
 	}
@@ -1264,7 +1326,7 @@ func (wh witnessHealth) hashes() ([]string, error) {
 // and for a mirror also the presence and validity of the right-edge tiles. It
 // returns the origin once verified, so the caller can label a later failure.
 func (wh witnessHealth) check(ctx context.Context, hash string) (string, error) {
-	signedCheckpoint, err := fs.ReadFile(wh.root.FS(), hash+"/checkpoint")
+	signedCheckpoint, err := fs.ReadFile(wh.root.FS(), path.Join(wh.mirror, hash, "checkpoint"))
 	if err != nil {
 		return "", fmt.Errorf("failed to read checkpoint: %w", err)
 	}
@@ -1280,14 +1342,14 @@ func (wh witnessHealth) check(ctx context.Context, hash string) (string, error) 
 	if h := witness.OriginHash(origin); h != hash {
 		return origin, fmt.Errorf("origin %q hashes to %s, not %s", origin, h, hash)
 	}
-	if !wh.mirror {
+	if wh.mirror == "" {
 		return origin, nil
 	}
 
 	// Read the right-edge hashes of the mirror tree through a verifying tile
 	// reader, which loads them from the served tiles and checks them against the
 	// signed checkpoint. This confirms the right-edge tiles exist and are valid.
-	sub, err := fs.Sub(wh.root.FS(), hash)
+	sub, err := fs.Sub(wh.root.FS(), "mirror/"+hash)
 	if err != nil {
 		return origin, err
 	}
@@ -1302,10 +1364,14 @@ func (wh witnessHealth) check(ctx context.Context, hash string) (string, error) 
 		}
 	}
 
+	if !wh.pending {
+		return origin, nil
+	}
+
 	// The mirror checkpoint must never be ahead of the pending witness
 	// checkpoint, which is signed by the witness cosigner and always present for
 	// a mirrored log (see c2sp.org/tlog-mirror).
-	signedPending, err := fs.ReadFile(wh.pendingRoot.FS(), hash+"/checkpoint")
+	signedPending, err := fs.ReadFile(wh.root.FS(), hash+"/checkpoint")
 	if err != nil {
 		return origin, fmt.Errorf("failed to read pending checkpoint: %w", err)
 	}
