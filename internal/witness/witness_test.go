@@ -520,7 +520,7 @@ func TestRejectsExtensions(t *testing.T) {
 	cp := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}}, "extra extension line\n")
 
 	// processAddCheckpointRequest must return errExtensions without signing.
-	cosig, err := w.processAddCheckpointRequest(context.Background(), []byte(request(0, nil, cp)))
+	cosig, err := w.processAddCheckpointRequest(context.Background(), []byte(request(0, nil, cp)), false)
 	if err != errExtensions {
 		t.Fatalf("got err %v, want errExtensions", err)
 	}

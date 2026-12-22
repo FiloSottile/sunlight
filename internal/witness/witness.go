@@ -304,6 +304,32 @@ func (l *logState) pendingLocked() (*logCheckpoint, error) {
 	return l.pending, nil
 }
 
+// checkStartedLocked returns errNotStarted if this mirrored log has not yet
+// been initialized by [Witness.startMirror] (no nextEntry, and View's head is
+// still empty). Must be called with l.mu held.
+//
+// A log with a minimum index may have pruned older entries and therefore
+// cannot prove consistency from an earlier tree. Holding back client
+// add-checkpoint requests until startMirror runs ensures the first tree View
+// accepts is the current checkpoint fetched directly from the log, rather than
+// an older checkpoint submitted by a client that would permanently wedge View.
+//
+// Logs that already have a non-empty head are allowed through: startMirror
+// either starts from that head or waits for the log to submit a newer one.
+func (w *Witness) checkStartedLocked(ctx context.Context, l *logState) error {
+	if l.nextEntry != -1 {
+		return nil
+	}
+	head, err := w.c.View.Head(ctx, l.origin)
+	if err != nil {
+		return fmtErrorf("internal error: couldn't get the head of the view")
+	}
+	if head.N != 0 {
+		return nil
+	}
+	return errNotStarted
+}
+
 // loadMirrorLocked fetches a mirrored log's committed mirror checkpoint from
 // LockBackend and updates l.mirror, l.mirrorLock, and l.nextEntry. Must be
 // called with l.mu held.
@@ -803,7 +829,7 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	cosig, err := w.processAddCheckpointRequest(r.Context(), body)
+	cosig, err := w.processAddCheckpointRequest(r.Context(), body, false)
 	if err, ok := err.(*conflictError); ok {
 		rw.Header().Set("Content-Type", "text/x.tlog.size")
 		rw.WriteHeader(http.StatusConflict)
@@ -823,6 +849,9 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
 	case errProof:
 		http.Error(rw, err.Error(), http.StatusUnprocessableEntity)
 		return
+	case errNotStarted:
+		http.Error(rw, err.Error(), http.StatusServiceUnavailable)
+		return
 	}
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
@@ -833,7 +862,9 @@ func (w *Witness) serveAddCheckpoint(rw http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (w *Witness) processAddCheckpointRequest(ctx context.Context, body []byte) (cosig []byte, err error) {
+// processAddCheckpointRequest handles an add-checkpoint request body.
+// starting is true for the internal submission made by [Witness.startMirror].
+func (w *Witness) processAddCheckpointRequest(ctx context.Context, body []byte, starting bool) (cosig []byte, err error) {
 	labels := prometheus.Labels{"error": "", "origin": "", "progress": ""}
 	defer func() {
 		if err != nil {
@@ -892,12 +923,12 @@ func (w *Witness) processAddCheckpointRequest(ctx context.Context, body []byte) 
 	if c.N > oldSize {
 		labels["progress"] = "true"
 	}
-	return w.updateCheckpoint(ctx, c.Origin, oldSize, c.N, c.Hash, proof, n)
+	return w.updateCheckpoint(ctx, c.Origin, oldSize, c.N, c.Hash, proof, n, starting)
 }
 
 func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
 	oldSize, newSize int64, newHash tlog.Hash, proof tlog.TreeProof,
-	submitted *note.Note) ([]byte, error) {
+	submitted *note.Note, starting bool) ([]byte, error) {
 
 	l, ok := w.stateForOrigin(origin)
 	if !ok {
@@ -911,6 +942,11 @@ func (w *Witness) updateCheckpoint(ctx context.Context, origin string,
 	}
 	if newSize == 0 && newHash != emptyTreeHash {
 		return nil, errProof
+	}
+	if !starting && w.originIsMirrored(origin) && w.c.MirrorKey != nil {
+		if err := w.checkStartedLocked(ctx, l); err != nil {
+			return nil, err
+		}
 	}
 
 	tree := tlog.Tree{N: newSize, Hash: newHash}

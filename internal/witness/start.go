@@ -77,7 +77,7 @@ func (w *Witness) startMirror(ctx context.Context, log Log) error {
 		if origin, _, _ := strings.Cut(string(checkpoint), "\n"); origin != log.Origin {
 			return fmt.Errorf("fetched checkpoint has origin %q", origin)
 		}
-		_, err = w.processAddCheckpointRequest(ctx, slices.Concat([]byte("old 0\n\n"), checkpoint))
+		_, err = w.processAddCheckpointRequest(ctx, slices.Concat([]byte("old 0\n\n"), checkpoint), true)
 		// A conflict means the log submitted a checkpoint in the meantime.
 		if _, ok := err.(*conflictError); err != nil && !ok {
 			return fmt.Errorf("couldn't add fetched checkpoint: %w", err)

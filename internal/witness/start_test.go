@@ -371,3 +371,75 @@ func TestMirrorNotReady(t *testing.T) {
 	checkMirrorSigs(t, w, log, 600, body)
 	checkMirrorTree(t, w, log, 600)
 }
+
+// TestMirrorMinIndexFirstCheckpoint checks that client add-checkpoint requests
+// for a mirrored log with a minimum index are rejected with 503 until
+// startMirror fetches the log's current checkpoint.
+func TestMirrorMinIndexFirstCheckpoint(t *testing.T) {
+	log := newTestMirrorLog(t, "example.com/testlog")
+	log.grow(t, 70000)
+	srv := serveTestLog(t, log, 70000)
+	w := newTestMirrorWitness(t)
+
+	// While the log is unreachable, reject an old checkpoint from a client.
+	const start = 257 * 256
+	mirrorLog := Log{Origin: log.origin, VKey: log.vkey, Mirror: true, MinIndex: 66000, Prefix: srv.url + "/missing"}
+	addTestLogs(t, w, mirrorLog)
+	code, body := addCheckpoint(t, w, log.addCheckpointBody(t, 0, 1000))
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("add-checkpoint before the mirror starts: got %d, want 503 (body %q)", code, body)
+	}
+	if head, err := w.c.View.Head(t.Context(), log.origin); err != nil || head.N != 0 {
+		t.Errorf("head of the view: got %v, %v, want size 0", head, err)
+	}
+
+	// Still rejected after a restart until AddLogs runs startMirror.
+	w, err := NewWitness(t.Context(), restartConfig(t, w.c))
+	fatalIfErr(t, err)
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 0, 1000))
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("add-checkpoint before the log is added: got %d, want 503 (body %q)", code, body)
+	}
+
+	mirrorLog.Prefix = srv.url
+	addTestLogs(t, w, mirrorLog)
+	checkMirrorInfo(t, w, log, 70000, start)
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 0, 1000))
+	if code != http.StatusConflict || body != "70000\n" {
+		t.Fatalf("add-checkpoint of an old checkpoint: got %d and body %q, want 409 and 70000", code, body)
+	}
+	log.grow(t, 100)
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 70000, 70100))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint: got %d, body %q", code, body)
+	}
+}
+
+// TestMirrorDisabled verifies that disabling MirrorKey lets the witness accept
+// add-checkpoint requests for a log that was previously marked mirrored but
+// never started mirroring.
+func TestMirrorDisabled(t *testing.T) {
+	log := newTestMirrorLog(t, "example.com/testlog")
+	log.grow(t, 70000)
+	srv := serveTestLog(t, log, 70000)
+	w := newTestMirrorWitness(t)
+
+	addTestLogs(t, w, Log{Origin: log.origin, VKey: log.vkey, Mirror: true, MinIndex: 66000, Prefix: srv.url + "/missing"})
+	code, body := addCheckpoint(t, w, log.addCheckpointBody(t, 0, 1000))
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("add-checkpoint before the mirror starts: got %d, want 503 (body %q)", code, body)
+	}
+
+	keys := *configKeys(w.c)
+	keys.mirror = nil
+	w, err := NewWitness(t.Context(), newConfigWithKeys(t, &keys, w.c.Backend, w.c.Lock))
+	fatalIfErr(t, err)
+	code, body = addCheckpoint(t, w, log.addCheckpointBody(t, 0, 1000))
+	if code != http.StatusOK {
+		t.Fatalf("add-checkpoint without a mirror key: got %d, body %q", code, body)
+	}
+	code, body = postAddEntries(t, w, log.addEntriesBody(t, 0, 1000, 1000, nil, 0))
+	if code == http.StatusOK {
+		t.Errorf("add-entries without a mirror key: got 200, body %q", body)
+	}
+}
