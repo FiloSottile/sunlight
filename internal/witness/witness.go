@@ -58,6 +58,14 @@ type Config struct {
 	// stored in Backend. If nil, c2sp.org/tlog-mirror endpoints are disabled.
 	MirrorKey signer.Key
 
+	// MirrorPath is the Backend prefix for mirror checkpoints, published at
+	// <MirrorPath>/<origin hash>/checkpoint. It is required if MirrorKey is
+	// set.
+	//
+	// Tiles are always stored under mirror/<origin hash>/tile/ because they
+	// are key-independent and can be shared across rotated mirror keys.
+	MirrorPath string
+
 	Backend ctlog.Backend
 	Lock    ctlog.LockBackend
 	Log     *slog.Logger
@@ -456,6 +464,9 @@ func NewWitness(ctx context.Context, config *Config) (*Witness, error) {
 		}
 		if len(name) > 255 {
 			return nil, fmt.Errorf("mirror name too long: %d bytes (max 255)", len(name))
+		}
+		if config.MirrorPath == "" {
+			return nil, fmt.Errorf("mirror path is required with a mirror key")
 		}
 	}
 
@@ -1767,7 +1778,7 @@ func (w *Witness) processAddEntriesCommit(ctx context.Context, c *logCheckpoint)
 	// As in [Witness.updateCheckpoint], publish a re-encoded checkpoint with
 	// the verified log signatures.
 	signed := marshalNote(c.String(), append(slices.Clone(c.LogSigs), sig)...)
-	backendKey := "mirror/" + OriginHash(c.Origin) + "/checkpoint"
+	backendKey := w.c.MirrorPath + "/" + OriginHash(c.Origin) + "/checkpoint"
 	if err := w.c.Backend.Upload(ctx, backendKey, signed, optsCheckpoint); err != nil {
 		return nil, fmtErrorf("internal error: failed to upload new checkpoint to backend: %w", err)
 	}

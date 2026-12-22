@@ -161,7 +161,9 @@ func newTestConfig(t *testing.T, mirror bool) *Config {
 // signer.Software, invalidating receipts just like a process restart.
 func restartConfig(t *testing.T, c *Config) *Config {
 	t.Helper()
-	return newConfigWithKeys(t, configKeys(c), c.Backend, c.Lock)
+	config := newConfigWithKeys(t, configKeys(c), c.Backend, c.Lock)
+	config.MirrorPath = c.MirrorPath
+	return config
 }
 
 func newConfigWithKeys(t *testing.T, keys *testKeys, backend ctlog.Backend, lock ctlog.LockBackend) *Config {
@@ -187,6 +189,7 @@ func newConfigWithKeys(t *testing.T, keys *testKeys, backend ctlog.Backend, lock
 	if keys.mirror != nil {
 		config.MirrorKey, err = s.Key(t.Context(), config.View, keys.mirror, true)
 		fatalIfErr(t, err)
+		config.MirrorPath = "mirror"
 	}
 	testConfigKeys.Store(config, keys)
 	t.Cleanup(func() { testConfigKeys.Delete(config) })

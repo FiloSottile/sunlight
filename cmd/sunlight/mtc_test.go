@@ -90,12 +90,13 @@ func TestMTCIssuerLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := &witness.Config{
-		ID:        "https://example.com/mirror",
-		View:      view,
-		MirrorKey: key,
-		Backend:   backend,
-		Lock:      lock,
-		Log:       logger,
+		ID:         "https://example.com/mirror",
+		View:       view,
+		MirrorKey:  key,
+		MirrorPath: "mirror",
+		Backend:    backend,
+		Lock:       lock,
+		Log:        logger,
 	}
 	w, err := witness.NewWitness(ctx, config)
 	if err != nil {

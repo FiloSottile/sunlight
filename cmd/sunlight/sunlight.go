@@ -1131,6 +1131,7 @@ func main() {
 		}
 		if mirrorKey != nil {
 			wc.MirrorKey = newKey(c.Witness.MirrorName, mirrorKey)
+			wc.MirrorPath = "mirror"
 		}
 		w, err := witness.NewWitness(ctx, wc)
 		if err != nil {
