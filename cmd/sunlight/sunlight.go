@@ -112,7 +112,7 @@ type Config struct {
 		Directory string
 	}
 
-	// Checkpoints, ETagS3, or DynamoDB configure the global lock backend, which
+	// Checkpoints or DynamoDB configure the global lock backend, which
 	// stores the latest checkpoint for each log, with compare-and-swap semantics.
 	//
 	// Note that these are global as an extra safety measure: entries are keyed
@@ -130,19 +130,6 @@ type Config struct {
 	//     $ sqlite3 checkpoints.db "CREATE TABLE checkpoints (logID BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT"
 	//
 	Checkpoints string
-
-	// ETagS3 is an S3-compatible object storage bucket that supports ETag on
-	// both reads and writes, and If-Match on writes, such as Tigris.
-	ETagS3 struct {
-		// Region is the AWS region for the S3 bucket.
-		Region string
-
-		// Bucket is the name of the S3 bucket.
-		Bucket string
-
-		// Endpoint is the base URL the AWS SDK will use to connect to S3.
-		Endpoint string
-	}
 
 	DynamoDB struct {
 		// Region is the AWS region for the DynamoDB table.
@@ -795,10 +782,8 @@ func main() {
 
 	var db ctlog.LockBackend
 	switch {
-	case c.Checkpoints != "" && c.DynamoDB.Table != "" ||
-		c.Checkpoints != "" && c.ETagS3.Bucket != "" ||
-		c.DynamoDB.Table != "" && c.ETagS3.Bucket != "":
-		fatalError(logger, "only one of Checkpoints, DynamoDB, or ETagS3 can be set at the same time")
+	case c.Checkpoints != "" && c.DynamoDB.Table != "":
+		fatalError(logger, "only one of Checkpoints or DynamoDB can be set at the same time")
 
 	case c.Checkpoints != "":
 		b, err := ctlog.NewSQLiteBackend(ctx, c.Checkpoints, logger)
@@ -813,15 +798,6 @@ func main() {
 			c.DynamoDB.Region, c.DynamoDB.Table, c.DynamoDB.Endpoint, logger)
 		if err != nil {
 			fatalError(logger, "failed to create DynamoDB backend", "err", err)
-		}
-		sunlightMetrics.MustRegister(b.Metrics()...)
-		db = b
-
-	case c.ETagS3.Bucket != "":
-		b, err := ctlog.NewETagBackend(ctx,
-			c.ETagS3.Region, c.ETagS3.Bucket, c.ETagS3.Endpoint, logger)
-		if err != nil {
-			fatalError(logger, "failed to create ETag S3 backend", "err", err)
 		}
 		sunlightMetrics.MustRegister(b.Metrics()...)
 		db = b

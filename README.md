@@ -61,7 +61,7 @@ The database must already exist, to prevent misconfigurations. Create it with
 sqlite3 checkpoints.db "CREATE TABLE checkpoints (logID BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT"
 ```
 
-Sunlight can alternatively use DynamoDB or S3-compatible object storage with `ETag` and `If-Match` support (such as Tigris) as global lock backends.
+Sunlight can alternatively use DynamoDB as the global lock backend.
 
 The global lock backend is trusted: an attacker who can modify it can cause Sunlight to sign a split view of the log.
 
