@@ -1,0 +1,14 @@
+# End-to-end witness and mirror flow.
+grow 600
+add-checkpoint -> 200
+state head=600 checkpoint=600 pending=600 next=0 mirror=none published=none
+add-entries 0 600 -> 200
+state next=600 mirror=600 published=600
+
+# An empty request at the mirror size refreshes the cosignature.
+add-entries 600 600 -> 200
+
+grow 600
+add-checkpoint 600 1200 -> 200
+add-entries 600 1200 -> 200
+state head=1200 checkpoint=1200 pending=1200 next=1200 mirror=1200 published=1200

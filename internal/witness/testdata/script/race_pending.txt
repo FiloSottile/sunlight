@@ -1,0 +1,9 @@
+# Advancing pending right before commit still commits the earlier
+# checkpoint while keeping the new pending checkpoint.
+grow 600
+add-checkpoint -> 200
+grow 600
+at commit: add-checkpoint -> 200
+add-entries 0 600 -> 200
+state pending=1200 mirror=600 published=600
+add-entries 600 1200 -> 200

@@ -1,0 +1,20 @@
+# sign-subtree signs with whichever ML-DSA key (witness or mirror)
+# cosigned the submitted checkpoint.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+
+sign-subtree 256 512 with=mirror -> 200
+sign-subtree 256 512 with=witness -> 200
+
+# Notes with multiple signatures are rejected.
+sign-subtree 256 512 with=mirror+witness -> 400
+# Including the log's signature is also rejected.
+sign-subtree 256 512 with=log+mirror -> 400
+
+# Older mirror checkpoints still work after the mirror advances.
+grow 600
+add-checkpoint -> 200
+add-entries 600 1200 -> 200
+sign-subtree 256 512 with=mirror size=600 -> 200
+sign-subtree 1024 1152 with=mirror -> 200

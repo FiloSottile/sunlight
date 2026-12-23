@@ -1,0 +1,7 @@
+# When a concurrent upload advances nextEntry mid-request, a truncated
+# upload's 202 reports the updated nextEntry.
+grow 600
+add-checkpoint -> 200
+at package 256: add-entries 0 600 packages=2 -> 202 pending=600 next=512
+add-entries 0 600 packages=2 cut=proof -> 202 pending=600 next=512
+add-entries 512 600 -> 200

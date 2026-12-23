@@ -1,0 +1,15 @@
+# If replacing the mirror checkpoint row succeeds in LockBackend but
+# returns an error, the mirror reloads the row and a retry publishes it.
+grow 300
+add-checkpoint -> 200
+add-entries 0 300 -> 200
+grow 300
+add-checkpoint -> 200
+
+fail replace mirror-row after
+add-entries 300 600 -> 500
+state mirror=600 published=300 next=600
+
+sleep 1m
+add-entries 600 600 -> 200
+state mirror=600 published=600

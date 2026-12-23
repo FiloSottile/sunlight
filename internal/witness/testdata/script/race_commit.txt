@@ -1,0 +1,17 @@
+# If a concurrent request commits a larger checkpoint before this one
+# commits, the mirror doesn't regress and returns 409.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+grow 600
+add-checkpoint -> 200
+at commit: add-entries 600 1200 -> 200
+add-entries 600 600 -> 409 pending=1200 next=1200
+state mirror=1200 published=1200
+
+# If a concurrent request commits the same size first, this request still
+# succeeds with a cosignature.
+grow 600
+add-checkpoint -> 200
+at commit: add-entries 1200 1800 -> 200
+add-entries 1200 1800 -> 200

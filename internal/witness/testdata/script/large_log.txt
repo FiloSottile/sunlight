@@ -1,0 +1,7 @@
+# Multi-request upload spanning >2 level-1 tiles, exercising level-2 tile
+# creation and read-back from the bucket.
+grow 131372
+add-checkpoint -> 200
+add-entries 0 131372 packages=200 gzip -> 202 pending=131372 next=51200
+add-entries 51200 131372 packages=200 gzip -> 202 pending=131372 next=102400
+add-entries 102400 131372 gzip -> 200

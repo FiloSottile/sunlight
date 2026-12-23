@@ -1,0 +1,10 @@
+# Mirror-only witness (no witness keys): add-checkpoint returns an empty
+# 200 without publishing a witness checkpoint, while mirroring and
+# sign-subtree with the mirror key work normally.
+witness no-witness-keys
+grow 600
+add-checkpoint -> 200
+state head=600 checkpoint=none pending=600
+add-entries 0 600 -> 200
+state mirror=600 published=600
+sign-subtree 256 512 with=mirror -> 200

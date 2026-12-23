@@ -1,0 +1,9 @@
+# Once nextEntry passes the ticket's checkpoint, a start-offset conflict
+# redirects the client to the current pending checkpoint.
+grow 4096
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=4096 next=0 ticket=t4096
+grow 4864
+add-checkpoint -> 200
+add-entries 0 8960 packages=34 gzip -> 202 pending=8960 next=8704
+add-entries 0 4096 packages=1 ticket=t4096 -> 409 pending=8960 next=8704

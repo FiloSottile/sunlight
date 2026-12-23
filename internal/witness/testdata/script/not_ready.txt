@@ -1,0 +1,10 @@
+# After a restart, a mirrored log with no mirror checkpoint returns 503
+# from add-entries until add-logs initializes nextEntry.
+grow 600
+add-checkpoint -> 200
+restart no-logs
+add-entries 0 600 -> 503
+add-logs
+add-entries 0 600 -> 422
+add-checkpoint 600 600 -> 200
+add-entries 0 600 -> 200

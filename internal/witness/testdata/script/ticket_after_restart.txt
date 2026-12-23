@@ -1,0 +1,12 @@
+# Tickets from before a restart fail decryption silently and redirect
+# the client to the current pending checkpoint.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 packages=2 -> 202 pending=600 next=512 ticket=t600
+grow 600
+add-checkpoint -> 200
+restart
+add-entries 512 600 ticket=t600 -> 422
+add-checkpoint -> 200
+add-entries 512 600 ticket=t600 -> 409 pending=1200 next=0
+add-entries 0 1200 -> 200

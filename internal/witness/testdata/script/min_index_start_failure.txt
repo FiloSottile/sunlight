@@ -1,0 +1,16 @@
+# Bucket upload or log tile-fetch failures during startMirror leave the
+# mirror unstarted until a later add-logs call succeeds.
+log testlog min-index=600
+grow 1000
+publish
+fail upload tile/1/000.p/2
+add-entries 0 0 -> 503
+state head=1000
+
+fail serve log-tile
+add-logs
+add-entries 0 0 -> 503
+
+add-logs
+add-entries 0 0 -> 409 pending=1000 next=512
+add-entries 512 1000 -> 200

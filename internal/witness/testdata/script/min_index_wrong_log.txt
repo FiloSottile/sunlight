@@ -1,0 +1,20 @@
+# startMirror rejects checkpoints signed by the wrong key or carrying a
+# different log's origin.
+log testlog min-index=max
+log other unmirrored
+grow 1000
+grow 500 log=other
+publish wrong-key
+add-entries 0 0 -> 503
+
+publish log=other
+publish as=other
+add-logs
+add-entries 0 0 -> 503
+state head=0 checkpoint=none
+state head=0 log=other
+
+publish
+add-logs
+add-entries 0 0 -> 409 pending=1000 next=768
+add-entries 768 1000 -> 200

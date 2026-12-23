@@ -1,0 +1,18 @@
+# Using a ticket, a client can still commit an older checkpoint behind nextEntry.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+grow 300
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=900 next=600 ticket=t900
+
+grow 300
+add-checkpoint -> 200
+add-entries 600 1200 packages=2 -> 202 pending=1200 next=1024
+
+add-entries 900 900 ticket=t900 -> 200
+state next=1024 mirror=900 published=900
+
+# Already-uploaded entries are skipped.
+add-entries 768 900 ticket=t900 -> 200
+converge

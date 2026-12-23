@@ -1,0 +1,13 @@
+# If a concurrent request commits a smaller checkpoint (via ticket) right
+# before this one commits, this request still advances the mirror.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+grow 300
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=900 next=600 ticket=t900
+grow 300
+add-checkpoint -> 200
+at commit: add-entries 900 900 ticket=t900 -> 200
+add-entries 600 1200 -> 200
+state mirror=1200 published=1200

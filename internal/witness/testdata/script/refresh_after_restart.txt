@@ -1,0 +1,17 @@
+# After a restart where View.Head still equals the mirror checkpoint, the
+# mirror obtains a fresh receipt on startup so logs polling add-entries
+# keep getting refreshed cosignatures.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+restart
+state head=600 pending=600 receipt=1 next=600 mirror=600 published=600
+add-entries 0 0 -> 409 pending=600 next=600
+sleep 1h
+add-entries 600 600 -> 200
+sleep 1h
+add-entries 600 600 -> 200
+
+# Resubmitting the same checkpoint via add-checkpoint also works.
+add-checkpoint 600 600 -> 200
+add-entries 600 600 -> 200

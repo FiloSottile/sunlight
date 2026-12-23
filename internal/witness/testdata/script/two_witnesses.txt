@@ -1,0 +1,34 @@
+# Two witnesses sharing the same stores and keys: a stale witness fails
+# its CAS write with 500, reloads the head, and then returns 409.
+log testlog
+log second
+grow 100
+add-checkpoint -> 200
+grow 100
+other: add-checkpoint 100 200 -> 200
+state head=200 checkpoint=200
+
+# First witness still has cached head 100 until a write forces a reload.
+state head=200 view=100
+add-checkpoint 200 200 -> 409 size=100
+grow 100
+add-checkpoint 100 300 -> 500
+state head=200 view=200
+add-checkpoint 100 300 -> 409 size=200
+add-checkpoint 200 300 -> 200
+state head=300 checkpoint=300 pending=300
+
+# Second witness's cached head is 200; refreshing it fails CAS (500)
+# rather than issuing a newer timestamp on an older tree size.
+sleep 1m
+other: add-checkpoint 200 200 -> 500
+other: add-checkpoint 200 200 -> 409 size=300
+other: add-checkpoint 300 300 -> 200
+
+# Submitting a fork to the second witness fails CAS on Create, preventing
+# a split view.
+grow 100 log=second
+add-checkpoint log=second -> 200
+other: add-checkpoint 0 100 fork log=second -> 500
+other: add-checkpoint 0 100 fork log=second -> 409 size=100
+state log=second head=100

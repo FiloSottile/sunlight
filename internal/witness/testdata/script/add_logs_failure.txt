@@ -1,0 +1,8 @@
+# If creating the mirror checkpoint row fails, the log is skipped and
+# retried on the next add-logs call.
+fail create mirror-row
+add-checkpoint -> 404
+
+add-logs
+add-checkpoint -> 200
+add-entries 0 0 -> 200

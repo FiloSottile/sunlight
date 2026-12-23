@@ -1,0 +1,15 @@
+# If the log's read API serves a checkpoint smaller than min-index, View
+# accepts it and startMirror waits until the log submits a newer one.
+log testlog min-index=600
+grow 1000
+publish 300
+add-entries 0 0 -> 503
+state head=300
+
+publish
+add-logs
+add-entries 0 0 -> 503
+add-checkpoint 300 1000 -> 200
+add-logs
+add-entries 0 0 -> 409 pending=1000 next=512
+add-entries 512 1000 -> 200

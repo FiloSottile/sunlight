@@ -1,0 +1,16 @@
+# Reject client add-checkpoint requests (503) before startMirror runs,
+# so a client can't wedge View on a checkpoint from before min-index.
+log testlog min-index=600
+grow 1000
+add-checkpoint 0 300 -> 503
+state head=0
+
+restart no-logs
+add-checkpoint 0 300 -> 503
+
+publish
+add-logs
+add-entries 0 0 -> 409 pending=1000 next=512
+add-checkpoint 0 300 -> 409 size=1000
+grow 100
+add-checkpoint 1000 1100 -> 200

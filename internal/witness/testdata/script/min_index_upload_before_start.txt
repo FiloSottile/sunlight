@@ -1,0 +1,7 @@
+# An upload starting before nextEntry (within the 2048-entry window) skips
+# the earlier entries and commits cleanly.
+log testlog min-index=600
+grow 1000
+publish
+add-entries 0 1000 -> 200
+state mirror=1000 published=1000

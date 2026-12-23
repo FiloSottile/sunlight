@@ -1,0 +1,12 @@
+# Restarting with no committed mirror checkpoint leaves pending unset
+# (422) until the log resubmits.
+grow 600
+add-checkpoint -> 200
+restart
+state head=600 pending=none next=0
+add-entries 0 600 -> 422
+
+# View still holds 600 across the restart.
+add-checkpoint 0 600 -> 409 size=600
+add-checkpoint 600 600 -> 200
+add-entries 0 600 -> 200

@@ -1,0 +1,25 @@
+# Empty add-entries at the mirror checkpoint refreshes the cosignature
+# timestamp even after pending and nextEntry have moved ahead.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+sleep 1h
+add-entries 600 600 -> 200
+
+grow 600
+add-checkpoint -> 200
+add-entries 600 1200 packages=1 -> 202 pending=1200 next=768
+sleep 1h
+add-entries 600 600 -> 200
+state head=1200 pending=1200 next=768 mirror=600 published=600
+
+# After a restart, View is at 1200 so the loaded mirror checkpoint (600)
+# has no receipt: add-entries returns 422 until the log resubmits, then
+# 409 pointing at 1200.
+restart
+state head=1200 pending=600 receipt=0 next=600 mirror=600
+add-entries 0 0 -> 409 pending=600 next=600
+add-entries 600 600 -> 422 no-receipt
+add-checkpoint -> 200
+add-entries 600 600 -> 409 pending=1200 next=600
+add-entries 600 1200 -> 200

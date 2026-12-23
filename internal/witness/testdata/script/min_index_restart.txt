@@ -1,0 +1,18 @@
+# Restarting before the first mirror checkpoint loses the in-memory
+# nextEntry, so add-entries returns 503 until add-logs re-runs startMirror.
+log testlog min-index=66000
+grow 70000
+publish
+add-entries 65792 70000 packages=3 -> 202 pending=70000 next=66560
+fetched checkpoint
+
+restart no-logs
+add-entries 66560 70000 -> 503
+
+# View already has the head, so startMirror only re-fetches the tiles.
+add-logs
+fetched !checkpoint tile/1/001.p/17
+add-entries 0 0 -> 422
+add-checkpoint 70000 70000 -> 200
+add-entries 0 0 -> 409 pending=70000 next=65792
+add-entries 65792 70000 -> 200

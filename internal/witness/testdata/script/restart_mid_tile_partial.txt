@@ -1,0 +1,19 @@
+# An abandoned upload to 1000 leaves only the width-232 partial tile
+# starting at 768.
+grow 900
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=900 next=0 ticket=t900
+grow 100
+add-checkpoint -> 200
+at commit: panic
+add-entries 0 1000 -> panic
+state next=1000 mirror=none
+
+# Committing 900 via ticket synthesizes the cut width-132 tiles so a
+# post-restart upload can resume from 900.
+add-entries 900 900 ticket=t900 -> 200
+
+restart
+grow 200
+add-checkpoint -> 200
+add-entries 900 1200 -> 200

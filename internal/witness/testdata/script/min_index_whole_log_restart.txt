@@ -1,0 +1,19 @@
+# For a min-index=max log, restarting before the first mirror checkpoint
+# restarts mirroring from the current View head once the log publishes it.
+log testlog min-index=max
+grow 300
+publish
+add-entries 0 0 -> 409 pending=300 next=256
+grow 300
+add-checkpoint 300 600 -> 200
+
+# The log hasn't published size 600 yet, so startMirror cannot start.
+restart
+add-entries 0 0 -> 503
+
+publish
+add-logs
+add-entries 0 0 -> 422
+add-checkpoint 600 600 -> 200
+add-entries 0 0 -> 409 pending=600 next=512
+add-entries 512 600 -> 200

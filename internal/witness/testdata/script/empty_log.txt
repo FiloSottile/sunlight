@@ -1,0 +1,8 @@
+# Mirroring an empty (size 0) log works and can be refreshed before it grows.
+add-checkpoint -> 200
+add-entries 0 0 -> 200
+state head=0 mirror=0 published=0
+add-entries 0 0 -> 200
+grow 300
+add-checkpoint -> 200
+add-entries 0 300 -> 200

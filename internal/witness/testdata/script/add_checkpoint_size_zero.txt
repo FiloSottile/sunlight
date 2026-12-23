@@ -1,0 +1,11 @@
+# Size 0 is only accepted with the empty tree hash; growing from size 0
+# requires an empty proof.
+add-checkpoint 0 0 bad-root -> 422
+state head=0 checkpoint=none
+add-checkpoint 0 0 -> 200
+add-checkpoint 0 0 bad-root -> 422
+
+grow 5
+add-checkpoint 0 5 extra-proof -> 422
+add-checkpoint 0 5 -> 200
+state head=5 checkpoint=5

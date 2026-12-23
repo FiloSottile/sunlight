@@ -1,0 +1,39 @@
+# AddLogs adds valid entries and skips invalid ones. Existing logs keep
+# their original key, and mirrored logs stay mirrored.
+log a unmirrored
+log b unmirrored
+grow 10 log=a
+grow 10 log=b
+add-checkpoint log=a -> 200
+add-entries 0 0 log=b -> 403
+
+# a is listed with a mismatched key and c with a malformed key; both are skipped.
+log a wrong-key
+log b
+log c bad-key
+log d
+add-logs
+add-checkpoint 10 10 log=a -> 200
+add-checkpoint 10 10 log=a wrong-key -> 403
+add-entries 0 0 log=a -> 403
+add-checkpoint log=b -> 200
+add-entries 0 10 log=b -> 200
+add-checkpoint log=c -> 404
+add-entries 0 0 log=d -> 422
+
+# Listing b as unmirrored does not disable mirroring.
+log b unmirrored
+add-logs
+add-entries 0 0 log=b -> 409 pending=10 next=10
+
+# Persisted logs are reloaded on startup.
+restart no-logs
+add-checkpoint 10 10 log=a -> 200
+add-checkpoint 10 10 log=b -> 200
+add-entries 10 10 log=b -> 200
+add-checkpoint log=c -> 404
+
+# d has no mirror checkpoint yet, so it isn't ready until add-logs runs.
+add-checkpoint log=d -> 503
+add-logs
+add-checkpoint log=d -> 200

@@ -1,0 +1,7 @@
+# Uploads may start up to 2048 (8*256) entries behind nextEntry, but no further.
+grow 8960
+add-checkpoint -> 200
+add-entries 0 8960 gzip -> 200
+add-entries 0 8960 packages=1 -> 409 pending=8960 next=8960
+add-entries 6911 8960 packages=1 -> 409 pending=8960 next=8960
+add-entries 6912 8960 gzip -> 200

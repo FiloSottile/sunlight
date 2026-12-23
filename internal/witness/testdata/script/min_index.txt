@@ -1,0 +1,28 @@
+# Starting a pruned log (min-index=66000): the mirror rounds down to tile
+# boundary 65792, fetches the log's checkpoint as pending, and pulls the
+# upper-level partial tiles needed for tree size 65792.
+log testlog min-index=66000
+grow 70000
+publish
+add-entries 0 0 -> 409 pending=70000 next=65792
+fetched checkpoint tile/1/001.p/17 tile/2/000.p/1
+state head=70000 mirror=none
+
+# Subsequent add-logs calls are no-ops.
+add-logs
+fetched none
+
+add-entries 65792 70000 -> 200
+state mirror=70000 published=70000
+
+# Grow past the initial level-1 tile, completing it using the pre-start hashes.
+grow 70000
+add-checkpoint 70000 140000 -> 200
+add-entries 70000 140000 -> 200
+
+# After a restart, nextEntry resumes from the mirror checkpoint without
+# re-reading the log.
+restart
+fetched none
+add-checkpoint 140000 140000 -> 200
+add-entries 0 0 -> 409 pending=140000 next=140000

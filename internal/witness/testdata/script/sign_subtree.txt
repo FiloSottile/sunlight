@@ -1,0 +1,36 @@
+# sign-subtree exchanges an ML-DSA witness checkpoint cosignature for a
+# subtree cosignature (witness without mirror key).
+witness no-mirror
+log testlog
+log stranger unknown
+grow 5
+add-checkpoint -> 200
+
+sign-subtree 4 5 -> 200
+sign-subtree 0 4 -> 200
+# Full-tree subtree requires an empty proof.
+sign-subtree 0 5 -> 200
+
+# Only notes bearing the single ML-DSA cosignature are accepted.
+sign-subtree 4 5 with=log+ed25519+witness -> 400
+sign-subtree 4 5 with=ed25519+witness -> 400
+sign-subtree 4 5 with=log -> 403
+sign-subtree 4 5 with=ed25519 -> 403
+
+sign-subtree 0 4 wrong-hash -> 422
+sign-subtree 4 5 bad-proof -> 422
+
+# Invalid subtree ranges or ranges past the tree size return 400.
+sign-subtree 1 3 -> 400
+sign-subtree 4 6 -> 400
+
+sign-subtree 0 0 log=stranger with=log -> 404
+
+# Advancing the witness or restarting doesn't invalidate older
+# checkpoints for sign-subtree.
+grow 5
+add-checkpoint -> 200
+sign-subtree 0 4 size=5 -> 200
+sign-subtree 8 10 -> 200
+restart
+sign-subtree 0 4 size=5 -> 200

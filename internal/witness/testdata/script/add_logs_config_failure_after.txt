@@ -1,0 +1,15 @@
+# If writing the updated config row succeeds in LockBackend but returns
+# an error, the running witness ignores the new log until add-logs runs
+# again or the process restarts.
+log testlog
+log late unknown
+add-checkpoint -> 200
+
+log late
+fail replace config-row after
+add-logs
+add-checkpoint log=late -> 404
+restart no-logs
+add-checkpoint log=late -> 503
+add-logs
+add-checkpoint log=late -> 200

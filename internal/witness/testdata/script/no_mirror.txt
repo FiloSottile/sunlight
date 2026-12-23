@@ -1,0 +1,5 @@
+# Without a mirror key, add-entries returns 403.
+witness no-mirror
+grow 600
+add-checkpoint -> 200
+add-entries 0 0 -> 403

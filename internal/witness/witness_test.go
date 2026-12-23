@@ -512,170 +512,6 @@ func request(oldSize int64, proof []string, signedCheckpoint []byte) string {
 	return b.String()
 }
 
-// TestRejectsExtensions checks that checkpoints with extension lines are
-// rejected, rather than being cosigned with a signature that doesn't cover the
-// extension lines.
-func TestRejectsExtensions(t *testing.T) {
-	origin := "example.com/log"
-	logSigner, vkey := newTestLog(t, origin)
-	w := newTestWitness(t, origin, vkey)
-
-	cp := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}}, "extra extension line\n")
-
-	// processAddCheckpointRequest must return errExtensions without signing.
-	cosig, err := w.processAddCheckpointRequest(context.Background(), []byte(request(0, nil, cp)), false)
-	if err != errExtensions {
-		t.Fatalf("got err %v, want errExtensions", err)
-	}
-	if cosig != nil {
-		t.Errorf("got cosignature %q, want none", cosig)
-	}
-
-	// Through the Handler, it must map to a 400 Bad Request.
-	code, body := addCheckpoint(t, w, request(0, nil, cp))
-	if code != http.StatusBadRequest {
-		t.Errorf("got status %d, want 400", code)
-	}
-	if !strings.Contains(body, "extension") {
-		t.Errorf("response body %q does not mention extensions", body)
-	}
-}
-
-// TestGrowFromSizeZero checks that a log which first cosigns an empty (size 0)
-// tree can subsequently grow. The consistency proof from size 0 is empty, so no
-// proof is checked.
-func TestGrowFromSizeZero(t *testing.T) {
-	origin := "example.com/log"
-	logSigner, vkey := newTestLog(t, origin)
-	w := newTestWitness(t, origin, vkey)
-
-	// First cosign the empty tree.
-	cp0 := signCheckpoint(t, logSigner, origin, nil, "")
-	if code, body := addCheckpoint(t, w, request(0, nil, cp0)); code != http.StatusOK {
-		t.Fatalf("cosigning size 0: got %d, body %q", code, body)
-	}
-
-	// Grow from the stored size 0 to size 5 with an empty proof.
-	cp5 := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}, {4}, {5}}, "")
-	code, body := addCheckpoint(t, w, request(0, nil, cp5))
-	if code != http.StatusOK {
-		t.Fatalf("growing from size 0: got %d, body %q", code, body)
-	}
-
-	// The returned cosignature must verify against the submitted checkpoint and
-	// cover the whole size-5 tree.
-	full := append(append([]byte{}, cp5...), body...)
-	n, err := note.Open(full, note.VerifierList(ed25519Signer(w).Verifier()))
-	if err != nil {
-		t.Fatalf("witness cosignature does not verify: %v", err)
-	}
-	c, err := torchwood.ParseCheckpoint(n.Text)
-	fatalIfErr(t, err)
-	if c.N != 5 {
-		t.Errorf("cosigned tree size = %d, want 5", c.N)
-	}
-}
-
-// TestResponseIsOnlyWitnessCosignature checks that the add-checkpoint response
-// carries only the witness's own cosignature, not the log's signature, which the
-// witness verifies and stores alongside its own but must not echo back.
-func TestResponseIsOnlyWitnessCosignature(t *testing.T) {
-	origin := "example.com/log"
-	logSigner, vkey := newTestLog(t, origin)
-	w := newTestWitness(t, origin, vkey)
-
-	cp := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}}, "")
-	code, body := addCheckpoint(t, w, request(0, nil, cp))
-	if code != http.StatusOK {
-		t.Fatalf("cosigning: got %d, body %q", code, body)
-	}
-
-	if n := strings.Count(body, "— "); n != 2 {
-		t.Errorf("response has %d signature lines, want 2 (only the witness's): %q", n, body)
-	}
-	if !strings.Contains(body, "— "+ed25519Signer(w).Verifier().Name()+" ") {
-		t.Errorf("response does not contain the witness's cosignature: %q", body)
-	}
-	if strings.Contains(body, "— "+origin+" ") {
-		t.Errorf("response echoes the log's signature: %q", body)
-	}
-
-	full := append(append([]byte{}, cp...), body...)
-	n, err := note.Open(full, note.VerifierList(ed25519Signer(w).Verifier(), mldsaSigner(w).Verifier()))
-	fatalIfErr(t, err)
-	var s1Found, s2Found bool
-	for _, sig := range n.Sigs {
-		switch sig.Hash {
-		case ed25519Signer(w).Verifier().KeyHash():
-			s1Found = true
-		case mldsaSigner(w).Verifier().KeyHash():
-			s2Found = true
-		}
-	}
-	if !s1Found {
-		t.Error("missing Ed25519 witness cosignature")
-	}
-	if !s2Found {
-		t.Error("missing ML-DSA-44 witness cosignature")
-	}
-}
-
-// TestSizeZeroRejectsProof checks that a non-empty proof is rejected when
-// growing from a stored size 0, since the consistency proof from size 0 must be
-// empty.
-func TestSizeZeroRejectsProof(t *testing.T) {
-	origin := "example.com/log"
-	logSigner, vkey := newTestLog(t, origin)
-	w := newTestWitness(t, origin, vkey)
-
-	cp0 := signCheckpoint(t, logSigner, origin, nil, "")
-	if code, body := addCheckpoint(t, w, request(0, nil, cp0)); code != http.StatusOK {
-		t.Fatalf("cosigning size 0: got %d, body %q", code, body)
-	}
-
-	cp5 := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}, {4}, {5}}, "")
-	bogusHash := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
-	if code, body := addCheckpoint(t, w, request(0, []string{bogusHash}, cp5)); code != http.StatusUnprocessableEntity {
-		t.Fatalf("non-empty proof from size 0: got %d, want 422 (body %q)", code, body)
-	}
-}
-
-// TestSizeZeroRequiresEmptyRoot checks that the witness refuses to cosign a
-// size-zero checkpoint whose root is not the empty tree hash (the hash of the
-// empty string, RFC 6962 Section 2.1), both on the first submission for a log
-// and when a size-zero checkpoint is already stored. Otherwise a log could get
-// two different checkpoints cosigned at size zero. https://c2sp.org/tlog-witness
-func TestSizeZeroRequiresEmptyRoot(t *testing.T) {
-	origin := "example.com/log"
-	logSigner, vkey := newTestLog(t, origin)
-
-	// A validly log-signed size-zero checkpoint with a non-empty root.
-	var bogusRoot tlog.Hash
-	bogusRoot[0] = 1
-	bogus := signTree(t, logSigner, origin, tlog.Tree{N: 0, Hash: bogusRoot})
-
-	t.Run("first submission", func(t *testing.T) {
-		w := newTestWitness(t, origin, vkey)
-		if code, body := addCheckpoint(t, w, request(0, nil, bogus)); code != http.StatusUnprocessableEntity {
-			t.Fatalf("bogus size-0 root as first submission: got %d, want 422 (body %q)", code, body)
-		}
-	})
-
-	t.Run("with stored size 0", func(t *testing.T) {
-		w := newTestWitness(t, origin, vkey)
-		// First cosign the genuine empty tree, leaving a stored size-0 checkpoint.
-		cp0 := signCheckpoint(t, logSigner, origin, nil, "")
-		if code, body := addCheckpoint(t, w, request(0, nil, cp0)); code != http.StatusOK {
-			t.Fatalf("cosigning size 0: got %d, body %q", code, body)
-		}
-		// A second size-0 checkpoint with a different root must be rejected, not
-		// cosigned as a second valid view of the log at size zero.
-		if code, body := addCheckpoint(t, w, request(0, nil, bogus)); code != http.StatusUnprocessableEntity {
-			t.Fatalf("bogus size-0 root over stored size 0: got %d, want 422 (body %q)", code, body)
-		}
-	})
-}
-
 // proveSubtree returns the subtree hash and the subtree consistency proof for
 // [start, end) of the tree over the given leaves.
 func proveSubtree(t *testing.T, leaves [][]byte, start, end int64) (tlog.Hash, torchwood.SubtreeProof) {
@@ -742,212 +578,46 @@ func witnessSigLines(t *testing.T, w *Witness, cosigs string) (ed25519Line, mlds
 	return
 }
 
-// TestSignSubtree checks the sign-subtree endpoint of a witness with no mirror
-// configured, which must not be affected by the missing mirror signer.
-func TestSignSubtree(t *testing.T) {
+// TestSignSubtreeRequestErrors verifies that malformed sign-subtree requests
+// are rejected with 400. TestScript only sends well-formed requests.
+func TestSignSubtreeRequestErrors(t *testing.T) {
 	origin := "example.com/log"
 	logSigner, vkey := newTestLog(t, origin)
 	w := newTestWitness(t, origin, vkey)
 
-	// Get the witness to cosign a size-5 checkpoint, and build the reference
-	// checkpoint carrying only the witness's ML-DSA-44 cosignature.
 	leaves := [][]byte{{1}, {2}, {3}, {4}, {5}}
 	cp := signCheckpoint(t, logSigner, origin, leaves, "")
 	code, cosigs := addCheckpoint(t, w, request(0, nil, cp))
 	if code != http.StatusOK {
 		t.Fatalf("add-checkpoint: got %d, body %q", code, cosigs)
 	}
-	ed25519Line, mldsaLine := witnessSigLines(t, w, cosigs)
+	_, mldsaLine := witnessSigLines(t, w, cosigs)
 	text := torchwood.Checkpoint{
 		Origin: origin, Tree: tlog.Tree{N: 5, Hash: treeHash(t, leaves)},
 	}.String()
-	witnessed := text + "\n" + mldsaLine
-
-	otherSigner, _ := newTestLog(t, "example.com/other")
-	otherCp := signCheckpoint(t, otherSigner, "example.com/other", leaves, "")
-
-	hash45, proof45 := proveSubtree(t, leaves, 4, 5)
-	hash04, proof04 := proveSubtree(t, leaves, 0, 4)
-	hash05, proof05 := proveSubtree(t, leaves, 0, 5)
-	badHash04 := hash04
-	badHash04[0] ^= 1
-	badProof45 := append(torchwood.SubtreeProof{}, proof45...)
-	badProof45[0][0] ^= 1
-
-	tests := []struct {
-		name       string
-		body       string
-		wantCode   int
-		wantBody   string
-		start, end int64
-		hash       tlog.Hash
-	}{
-		{
-			name:     "leaf subtree",
-			body:     subtreeRequest(4, 5, hash45, proof45, witnessed),
-			wantCode: http.StatusOK,
-			start:    4, end: 5, hash: hash45,
-		},
-		{
-			name:     "inner subtree",
-			body:     subtreeRequest(0, 4, hash04, proof04, witnessed),
-			wantCode: http.StatusOK,
-			start:    0, end: 4, hash: hash04,
-		},
-		{
-			name:     "full tree subtree with empty proof",
-			body:     subtreeRequest(0, 5, hash05, proof05, witnessed),
-			wantCode: http.StatusOK,
-			start:    0, end: 5, hash: hash05,
-		},
-		{
-			name:     "log and witness signatures",
-			body:     subtreeRequest(4, 5, hash45, proof45, string(cp)+cosigs),
-			wantCode: http.StatusBadRequest,
-			wantBody: "invalid input",
-		},
-		{
-			name:     "Ed25519 and ML-DSA-44 witness cosignatures",
-			body:     subtreeRequest(4, 5, hash45, proof45, text+"\n"+ed25519Line+mldsaLine),
-			wantCode: http.StatusBadRequest,
-			wantBody: "invalid input",
-		},
-		{
-			name:     "misaligned subtree range",
-			body:     subtreeRequest(1, 3, hash45, nil, witnessed),
-			wantCode: http.StatusBadRequest,
-			wantBody: "invalid input",
-		},
-		{
-			name:     "end past checkpoint size",
-			body:     subtreeRequest(4, 6, hash45, proof45, witnessed),
-			wantCode: http.StatusBadRequest,
-			wantBody: "invalid input",
-		},
-		{
-			name:     "non-canonical start",
-			body:     "subtree 04 5\n" + hash45.String() + "\n\n" + witnessed,
-			wantCode: http.StatusBadRequest,
-			wantBody: "invalid input",
-		},
-		{
-			name:     "missing checkpoint",
-			body:     "subtree 4 5\n" + hash45.String() + "\n",
-			wantCode: http.StatusBadRequest,
-			wantBody: "invalid input",
-		},
-		{
-			name:     "wrong subtree hash",
-			body:     subtreeRequest(0, 4, badHash04, proof04, witnessed),
-			wantCode: http.StatusUnprocessableEntity,
-			wantBody: "bad consistency proof",
-		},
-		{
-			name:     "wrong proof",
-			body:     subtreeRequest(4, 5, hash45, badProof45, witnessed),
-			wantCode: http.StatusUnprocessableEntity,
-			wantBody: "bad consistency proof",
-		},
-		{
-			name:     "unknown log",
-			body:     subtreeRequest(4, 5, hash45, proof45, string(otherCp)),
-			wantCode: http.StatusNotFound,
-			wantBody: "unknown log",
-		},
-		{
-			name:     "log signature only",
-			body:     subtreeRequest(4, 5, hash45, proof45, string(cp)),
-			wantCode: http.StatusForbidden,
-			wantBody: "invalid signature",
-		},
-		{
-			// The Ed25519 witness cosignature can't be exchanged for a subtree
-			// cosignature, which only the ML-DSA-44 key can produce. In
-			// particular, this must be an error, not an empty 200 response.
-			name:     "Ed25519 witness cosignature only",
-			body:     subtreeRequest(4, 5, hash45, proof45, text+"\n"+ed25519Line),
-			wantCode: http.StatusForbidden,
-			wantBody: "invalid signature",
-		},
+	hash, proof := proveSubtree(t, leaves, 4, 5)
+	good := subtreeRequest(4, 5, hash, proof, text+"\n"+mldsaLine)
+	if code, body := signSubtree(t, w, good); code != http.StatusOK {
+		t.Fatalf("sign-subtree: got %d, body %q", code, body)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			code, body := signSubtree(t, w, tt.body)
-			if code != tt.wantCode {
-				t.Errorf("got status %d, want %d (body %q)", code, tt.wantCode, body)
+
+	for name, body := range map[string]string{
+		"non-canonical start": strings.Replace(good, "subtree 4 5", "subtree 04 5", 1),
+		"non-canonical end":   strings.Replace(good, "subtree 4 5", "subtree 4 05", 1),
+		"negative start":      strings.Replace(good, "subtree 4 5", "subtree -4 5", 1),
+		"missing checkpoint":  strings.TrimSuffix(good, "\n"+text+"\n"+mldsaLine),
+		"missing hash":        "subtree 4 5\n\n" + text + "\n" + mldsaLine,
+		"bad proof hash":      strings.Replace(good, "\n\n", "\nnot a hash\n\n", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if body == good {
+				t.Fatal("the request is the well-formed one")
 			}
-			if !strings.Contains(body, tt.wantBody) {
-				t.Errorf("body %q does not contain %q", body, tt.wantBody)
-			}
-			if tt.wantCode != http.StatusOK {
-				return
-			}
-			// A success response must be exactly one base64-encoded subtree
-			// cosignature from the witness's ML-DSA-44 key.
-			if !mldsaSigner(w).Verifier().VerifySubtreeRaw(origin, tt.start, tt.end, tt.hash, decodeSubtreeSig(t, body)) {
-				t.Errorf("cosignature does not verify over subtree [%d, %d): %q", tt.start, tt.end, body)
+			code, got := signSubtree(t, w, body)
+			if code != http.StatusBadRequest || !strings.Contains(got, "invalid input") {
+				t.Errorf("got %d %q, want 400 invalid input", code, got)
 			}
 		})
-	}
-}
-
-// forgeWitnessSigLine builds a signature line keyed to the witness's own name
-// and key hash but carrying a signature that cannot verify, as an attacker would
-// append to a submitted checkpoint. The witness's own verifier is not in the set
-// used at ingress (only the log's is), so note.Open treats this line as
-// unverified there; but it matches the witness's (name, key hash) if the
-// stored note is later re-opened with the witness's verifier.
-func forgeWitnessSigLine(t *testing.T, w *Witness) string {
-	t.Helper()
-	v := ed25519Signer(w).Verifier()
-	var blob [4 + ed25519.SignatureSize]byte
-	binary.BigEndian.PutUint32(blob[:4], v.KeyHash())
-	// blob[4:] is left as zeros: a signature that cannot verify.
-	return "— " + v.Name() + " " + base64.StdEncoding.EncodeToString(blob[:])
-}
-
-// TestForgedWitnessSigLineDoesNotPoisonState is a regression test for
-// ANT-2026-SAPGR4D6. An attacker who appends a bogus signature line keyed to the
-// witness's own name and key hash to an otherwise valid checkpoint must not be
-// able to wedge the witness. The forged line is unverified at ingress, but if it
-// were persisted verbatim it would make every later add-checkpoint request for
-// that log fail when the stored note is re-opened with the witness's verifier.
-func TestForgedWitnessSigLineDoesNotPoisonState(t *testing.T) {
-	origin := "example.com/log"
-	logSigner, vkey := newTestLog(t, origin)
-	w := newTestWitness(t, origin, vkey)
-
-	// A valid log-signed size-0 checkpoint, with a forged witness-keyed
-	// signature line appended by the attacker.
-	cp0 := signCheckpoint(t, logSigner, origin, nil, "")
-	poisoned := append(append([]byte{}, cp0...), []byte(forgeWitnessSigLine(t, w)+"\n")...)
-
-	// Ingress verifies only the log's signature, so the forged line is treated
-	// as unverified and the request is accepted and cosigned.
-	if code, body := addCheckpoint(t, w, request(0, nil, poisoned)); code != http.StatusOK {
-		t.Fatalf("cosigning checkpoint with forged witness line: got %d, want 200 (body %q)", code, body)
-	}
-
-	// The witness must have kept only the signatures it verified plus its own,
-	// so a subsequent legitimate request still succeeds.
-	cp5 := signCheckpoint(t, logSigner, origin, [][]byte{{1}, {2}, {3}, {4}, {5}}, "")
-	if code, body := addCheckpoint(t, w, request(0, nil, cp5)); code != http.StatusOK {
-		t.Fatalf("growing after submit with forged witness line: got %d, want 200 (body %q)", code, body)
-	}
-
-	// The published checkpoint must open under the witness's own verifier and
-	// must still carry a valid log signature (so the witness can prove the
-	// checkpoint it cosigned was genuinely log-signed). The forged line must be
-	// gone.
-	stored, err := w.c.Backend.Fetch(context.Background(), OriginHash(origin)+"/checkpoint")
-	fatalIfErr(t, err)
-	if _, err := note.Open(stored, note.VerifierList(ed25519Signer(w).Verifier())); err != nil {
-		t.Errorf("published checkpoint does not open with witness verifier: %v", err)
-	}
-	logVerifier, err := note.NewVerifier(vkey)
-	fatalIfErr(t, err)
-	if _, err := note.Open(stored, note.VerifierList(logVerifier)); err != nil {
-		t.Errorf("published checkpoint does not retain a valid log signature: %v", err)
 	}
 }
 
@@ -982,53 +652,6 @@ func TestPullLogListSkipsNameCollision(t *testing.T) {
 	if _, ok := w.metaForOrigin("example.com/other"); !ok {
 		t.Error("non-colliding origin was not adopted into the witness config")
 	}
-}
-
-func TestAddLogs(t *testing.T) {
-	ctx := context.Background()
-	w := newTestMirrorWitness(t)
-	newKey := func(origin string) string {
-		t.Helper()
-		_, vkey, err := note.GenerateKey(rand.Reader, origin)
-		fatalIfErr(t, err)
-		return vkey
-	}
-	keyA, keyB := newKey("example.com/a"), newKey("example.com/b")
-	addTestLogs(t, w, Log{Origin: "example.com/a", VKey: keyA}, Log{Origin: "example.com/b", VKey: keyB})
-	checkLogs := func(wantAll, wantMirrored string) {
-		t.Helper()
-		all, mirrored := w.Logs()
-		if got := strings.Join(all, " "); got != wantAll {
-			t.Errorf("known logs are %q, want %q", got, wantAll)
-		}
-		if got := strings.Join(mirrored, " "); got != wantMirrored {
-			t.Errorf("mirrored logs are %q, want %q", got, wantMirrored)
-		}
-	}
-	checkLogs("example.com/a example.com/b", "")
-
-	// A log listed with a different key than the known one is skipped, and
-	// the logs after it are still added.
-	fatalIfErr(t, w.AddLogs(ctx, "second", []Log{
-		{Origin: "example.com/a", VKey: newKey("example.com/a"), Mirror: true},
-		{Origin: "example.com/b", VKey: keyB, Mirror: true},
-		{Origin: "example.com/c", VKey: "not a vkey"},
-		{Origin: "example.com/d", VKey: newKey("example.com/d"), Mirror: true},
-	}))
-	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
-	l, _ := w.metaForOrigin("example.com/a")
-	if len(l.Verifiers) != 1 || l.Verifiers[0].vkey != keyA {
-		t.Errorf("the key of a known log changed")
-	}
-
-	// A mirrored log stays mirrored when a list has it as witness-only.
-	addTestLogs(t, w, Log{Origin: "example.com/b", VKey: keyB})
-	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
-
-	// The logs are loaded again at the next start.
-	w, err := NewWitness(ctx, restartConfig(t, w.c))
-	fatalIfErr(t, err)
-	checkLogs("example.com/a example.com/b example.com/d", "example.com/b example.com/d")
 }
 
 func TestStoredLogKeys(t *testing.T) {

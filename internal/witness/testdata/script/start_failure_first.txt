@@ -1,0 +1,6 @@
+# Initial startup fails if creating the config row fails.
+fail create config-row
+restart -> error
+restart
+add-checkpoint -> 200
+add-entries 0 0 -> 200

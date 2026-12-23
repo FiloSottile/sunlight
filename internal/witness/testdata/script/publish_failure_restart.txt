@@ -1,0 +1,14 @@
+# If publishing a committed mirror checkpoint fails and the witness
+# restarts while View is still at that size, the mirror gets a fresh
+# receipt and publishes it on retry.
+grow 600
+add-checkpoint -> 200
+fail upload mirror-checkpoint
+add-entries 0 600 -> 500
+restart
+state head=600 pending=600 receipt=1 next=600 mirror=600 published=none
+
+# Because the mirror checkpoint matches View.Head, [600, 600) succeeds
+# without a new add-checkpoint.
+add-entries 600 600 -> 200
+state mirror=600 published=600

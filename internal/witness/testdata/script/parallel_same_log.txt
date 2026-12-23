@@ -1,0 +1,13 @@
+# Concurrent requests targeting the same log.
+grow 300
+parallel: add-checkpoint | add-checkpoint | add-entries 0 0
+state head=300 checkpoint=300 pending=300
+parallel: add-entries 0 300 | add-entries 0 300 | add-entries 0 256
+state mirror=300 published=300 next=300
+
+# Refreshing the mirror checkpoint and signing a subtree concurrently with a new checkpoint.
+grow 300
+parallel: add-checkpoint -> 200 | add-entries 300 300 -> 200 | sign-subtree 0 256 with=mirror -> 200
+state head=600 pending=600 mirror=300
+parallel: add-entries 300 600 | add-entries 300 600 packages=1 | add-checkpoint -> 200
+converge

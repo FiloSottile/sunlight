@@ -1,0 +1,11 @@
+# If another witness commits the mirror checkpoint right before our
+# Replace, CAS fails (500) and we reload the new mirror checkpoint.
+grow 300
+add-checkpoint -> 200
+other: add-checkpoint 300 300 -> 200
+at replace mirror-row: other: add-entries 0 300 -> 200
+add-entries 0 300 -> 500
+state mirror=300 published=300 next=300
+add-entries 300 300 -> 200
+converge
+other: converge

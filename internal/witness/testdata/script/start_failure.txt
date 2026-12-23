@@ -1,0 +1,17 @@
+# Startup fails if reading the config row, a log key row, or a mirror
+# checkpoint row fails.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+
+fail fetch mirror-row
+restart -> error
+fail fetch config-row
+restart -> error
+fail fetch key-row
+restart -> error
+
+restart
+state head=600 mirror=600 published=600 next=600 pending=600
+add-checkpoint 600 600 -> 200
+add-entries 600 600 -> 200

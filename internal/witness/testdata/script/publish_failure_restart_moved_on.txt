@@ -1,0 +1,16 @@
+# Same as publish_failure_restart, except the log submits a newer
+# checkpoint after the restart before the retry.
+grow 600
+add-checkpoint -> 200
+fail upload mirror-checkpoint
+add-entries 0 600 -> 500
+restart
+
+# Startup already obtained a receipt for 600, so advancing pending to
+# 1200 still allows [600, 600) to publish 600.
+grow 600
+add-checkpoint -> 200
+add-entries 600 600 -> 200
+state mirror=600 published=600
+add-entries 600 1200 -> 200
+state mirror=1200 published=1200

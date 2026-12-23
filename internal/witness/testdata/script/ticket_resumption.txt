@@ -1,0 +1,9 @@
+# Chained 202 responses each return a ticket for the upload's checkpoint,
+# allowing multi-request resumption after pending advances.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 packages=1 -> 202 pending=600 next=256 ticket=first
+grow 600
+add-checkpoint -> 200
+add-entries 256 600 packages=1 ticket=first -> 202 pending=600 next=512 ticket=second
+add-entries 512 600 ticket=second -> 200

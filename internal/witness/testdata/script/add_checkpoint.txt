@@ -1,0 +1,28 @@
+# Basic add-checkpoint flow: cosign growing checkpoints, and reject
+# unverifiable checkpoints or proofs from the wrong old size.
+log testlog
+log stranger unknown
+grow 1
+add-checkpoint -> 200
+state head=1 checkpoint=1
+
+grow 2
+add-checkpoint wrong-key -> 403
+add-checkpoint unsigned -> 400
+add-checkpoint no-proof -> 422
+add-checkpoint bad-proof -> 422
+add-checkpoint extra-proof -> 422
+add-checkpoint bad-root -> 422
+add-checkpoint extension -> 400
+state head=1 checkpoint=1
+
+grow 3 log=stranger
+add-checkpoint log=stranger -> 404
+
+add-checkpoint -> 200
+grow 2
+add-checkpoint 1 5 -> 409 size=3
+add-checkpoint 0 5 -> 409 size=3
+add-checkpoint 3 5 -> 200
+add-checkpoint 0 5 -> 409 size=5
+state head=5 checkpoint=5

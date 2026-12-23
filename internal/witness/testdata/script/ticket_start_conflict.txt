@@ -1,0 +1,10 @@
+# On a start-offset conflict with a valid ticket still ahead of
+# nextEntry, 409 returns the ticket's checkpoint so the client can reuse
+# its proofs.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 packages=2 -> 202 pending=600 next=512 ticket=t600
+grow 600
+add-checkpoint -> 200
+add-entries 600 600 ticket=t600 -> 409 pending=600 next=512 ticket=again
+add-entries 512 600 ticket=again -> 200

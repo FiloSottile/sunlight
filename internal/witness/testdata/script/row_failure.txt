@@ -1,0 +1,16 @@
+# If replacing the mirror checkpoint row fails before taking effect,
+# MirrorKey hasn't signed 600 and can still re-sign 300.
+grow 300
+add-checkpoint -> 200
+add-entries 0 300 -> 200
+grow 300
+add-checkpoint -> 200
+
+fail replace mirror-row
+add-entries 300 600 -> 500
+state mirror=300 published=300 next=600
+
+sleep 1m
+add-entries 300 300 -> 200
+add-entries 300 600 -> 200
+state mirror=600 published=600

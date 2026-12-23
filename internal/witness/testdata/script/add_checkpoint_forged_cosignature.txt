@@ -1,0 +1,9 @@
+# Regression test for ANT-2026-SAPGR4D6: a forged signature line bearing
+# the witness's own name and key hash must be stripped rather than
+# persisted, or the published checkpoint would fail note.Open.
+add-checkpoint forged-cosignature -> 200
+grow 5
+add-checkpoint forged-cosignature -> 200
+state head=5 checkpoint=5
+grow 5
+add-checkpoint -> 200

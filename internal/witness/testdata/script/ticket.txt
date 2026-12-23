@@ -1,0 +1,15 @@
+# A ticket lets a client finish uploading an earlier checkpoint after
+# pending has moved on.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 packages=2 -> 202 pending=600 next=512 ticket=t600
+
+grow 600
+add-checkpoint -> 200
+
+# Without the ticket, 600 is rejected with 409 pointing at 1200.
+add-entries 512 600 -> 409 pending=1200 next=512
+
+add-entries 512 600 ticket=t600 -> 200
+state pending=1200 mirror=600 published=600
+add-entries 600 1200 -> 200

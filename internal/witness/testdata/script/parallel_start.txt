@@ -1,0 +1,9 @@
+# Concurrent add-logs and add-checkpoint while a pruned mirror starts.
+log testlog min-index=600
+grow 700
+restart
+add-checkpoint -> 503
+publish
+parallel: add-logs | add-checkpoint | add-logs
+state next=512
+converge

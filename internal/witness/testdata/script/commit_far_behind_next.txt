@@ -1,0 +1,10 @@
+# A zero-entry commit request is always within the upload window, even
+# when nextEntry is more than 2048 entries ahead.
+grow 300
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=300 next=0 ticket=t300
+grow 8660
+add-checkpoint -> 200
+add-entries 0 8960 packages=34 gzip -> 202 pending=8960 next=8704
+add-entries 300 300 ticket=t300 -> 200
+state next=8704 mirror=300 published=300

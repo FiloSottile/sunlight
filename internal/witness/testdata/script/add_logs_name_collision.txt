@@ -1,0 +1,7 @@
+# Logs whose origin collides with the witness or mirror name are skipped.
+log testlog
+log witness
+log mirror
+add-checkpoint log=witness -> 404
+add-checkpoint log=mirror -> 404
+add-checkpoint -> 200

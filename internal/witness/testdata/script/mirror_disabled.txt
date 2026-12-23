@@ -1,0 +1,10 @@
+# Disabling the mirror key lets the witness cosign a log that was marked
+# mirrored with a min-index but never started.
+log testlog min-index=600
+grow 1000
+add-checkpoint 0 300 -> 503
+
+witness no-mirror
+restart no-logs
+add-checkpoint 0 300 -> 200
+add-entries 0 300 -> 403

@@ -1,0 +1,10 @@
+# If uploading the published witness checkpoint fails, return 500 rather
+# than handing out unpublished cosignatures; the log retries at the new size.
+grow 300
+fail upload checkpoint
+add-checkpoint -> 500
+state head=300 checkpoint=none pending=300
+
+add-checkpoint 0 300 -> 409 size=300
+add-checkpoint 300 300 -> 200
+state head=300 checkpoint=300

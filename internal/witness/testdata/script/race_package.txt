@@ -1,0 +1,9 @@
+# If a concurrent request uploads and commits the entire range before our
+# first package runs, we still complete with a cosignature.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 -> 200
+grow 600
+add-checkpoint -> 200
+at package 600: add-entries 600 1200 -> 200
+add-entries 600 1200 -> 200

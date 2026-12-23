@@ -1,0 +1,9 @@
+# Concurrent requests targeting two different logs.
+log one
+log two
+grow 300 log=one
+grow 600 log=two
+parallel: add-checkpoint log=one -> 200 | add-checkpoint log=two -> 200
+parallel: add-entries 0 300 log=one -> 200 | add-entries 0 600 log=two -> 200 | sign-subtree 0 256 log=one -> 200
+state log=one head=300 mirror=300 published=300
+state log=two head=600 mirror=600 published=600

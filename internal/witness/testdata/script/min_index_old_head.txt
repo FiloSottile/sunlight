@@ -1,0 +1,19 @@
+# If the witness already tracked a head below min-index before mirroring
+# was enabled, startMirror waits for a newer checkpoint rather than
+# fetching from the read API.
+log testlog unmirrored
+grow 140000
+publish
+add-checkpoint 0 1000 -> 200
+
+log testlog min-index=66000
+add-logs
+add-entries 0 0 -> 503
+fetched none
+
+# The log has already grown past 70000, so startMirror falls back to full tiles.
+add-checkpoint 1000 70000 -> 200
+add-logs
+fetched !checkpoint tile/1/001
+add-entries 0 0 -> 409 pending=70000 next=65792
+add-entries 65792 70000 -> 200

@@ -1,0 +1,20 @@
+# Tampered, malformed, or cross-log tickets are ignored (409).
+log a
+log b
+grow 600 log=a
+add-checkpoint log=a -> 200
+add-entries 0 600 packages=2 log=a -> 202 pending=600 next=512 ticket=a600
+grow 600 log=a
+add-checkpoint log=a -> 200
+grow 600 log=b
+add-checkpoint log=b -> 200
+add-entries 0 600 packages=2 log=b -> 202 pending=600 next=512 ticket=b600
+grow 600 log=b
+add-checkpoint log=b -> 200
+
+add-entries 512 600 ticket=a600 tampered log=a -> 409 pending=1200 next=512
+add-entries 512 600 ticket=garbage log=a -> 409 pending=1200 next=512
+add-entries 512 600 ticket=a600 log=b -> 409 pending=1200 next=512
+
+add-entries 512 600 ticket=a600 log=a -> 200
+add-entries 512 600 ticket=b600 log=b -> 200

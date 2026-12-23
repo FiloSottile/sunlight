@@ -1,0 +1,20 @@
+# If View's head advances ahead of pending (after a failed write) and
+# startMirror sets nextEntry past pending, pending is dropped so clients
+# can't upload against a stale checkpoint.
+log testlog min-index=600
+grow 700
+publish 300
+add-entries 0 0 -> 503
+state head=300 pending=300
+
+fail replace head-row after
+add-checkpoint 300 700 -> 500
+state head=700 pending=300
+
+publish
+add-logs
+state next=512 pending=none
+add-entries 0 0 -> 422
+add-checkpoint 300 700 -> 409 size=700
+add-checkpoint 700 700 -> 200
+add-entries 512 700 -> 200

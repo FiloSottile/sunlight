@@ -1,0 +1,19 @@
+# Truncation handling per c2sp.org/tlog-mirror: 400 if the first package
+# is incomplete, 202 if at least one full package was processed.
+grow 600
+add-checkpoint -> 200
+
+add-entries 0 600 packages=1 cut=all -> 400
+add-entries 0 600 packages=1 cut=entries -> 400
+add-entries 0 600 packages=1 cut=count -> 400
+add-entries 0 600 packages=1 cut=proof -> 400
+state next=0
+
+# Truncating the second package saves the first and returns 202.
+add-entries 0 600 packages=2 cut=entries -> 202 pending=600 next=256
+add-entries 0 600 packages=2 cut=count -> 202 pending=600 next=256
+add-entries 0 600 packages=2 cut=proof -> 202 pending=600 next=256
+
+# Deliberate partial uploads also return 202.
+add-entries 256 600 packages=1 -> 202 pending=600 next=512
+add-entries 512 600 -> 200

@@ -1,0 +1,12 @@
+# If saving the updated config row fails, the new log isn't added until
+# the next add-logs call.
+log testlog
+log late unknown
+add-checkpoint -> 200
+
+log late
+fail replace config-row
+add-logs
+add-checkpoint log=late -> 404
+add-logs
+add-checkpoint log=late -> 200

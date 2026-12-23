@@ -1,0 +1,9 @@
+# If uploading the second package's data tile fails, the first package
+# remains committed and the upload resumes from 256.
+grow 600
+add-checkpoint -> 200
+fail upload tile/entries/001
+add-entries 0 600 -> 500
+add-entries 0 0 -> 409 pending=600 next=256
+state mirror=none
+add-entries 256 600 -> 200

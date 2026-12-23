@@ -1,0 +1,21 @@
+# Logs with min-index=max start mirroring at their checkpoint size
+# rounded down to a 256-entry tile boundary.
+log empty min-index=max
+log small min-index=max
+log tile min-index=max
+log large min-index=max
+grow 100 log=small
+grow 256 log=tile
+grow 70000 log=large
+publish log=empty
+publish log=small
+publish log=tile
+publish log=large
+
+add-entries 0 0 log=empty -> 200
+add-entries 0 0 log=small -> 409 pending=100 next=0
+add-entries 0 100 log=small -> 200
+add-entries 0 0 log=tile -> 409 pending=256 next=256
+add-entries 256 256 log=tile -> 200
+add-entries 0 0 log=large -> 409 pending=70000 next=69888
+add-entries 69888 70000 log=large -> 200

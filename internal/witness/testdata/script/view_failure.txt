@@ -1,0 +1,25 @@
+# If View fails to persist a head (on Create or Replace), add-checkpoint
+# returns 500 without cosigning.
+grow 300
+fail create head-row
+add-checkpoint -> 500
+state head=0 checkpoint=none
+add-checkpoint -> 200
+
+grow 300
+fail replace head-row
+add-checkpoint -> 500
+state head=300 checkpoint=300 pending=300
+add-checkpoint -> 200
+
+# If Replace persists the head before returning an error, pending stays
+# at 600 until the log resubmits 900.
+grow 300
+fail replace head-row after
+add-checkpoint -> 500
+state head=900 checkpoint=600 pending=600
+add-entries 0 900 -> 409 pending=600 next=0
+add-checkpoint -> 409 size=900
+add-checkpoint -> 200
+state head=900 checkpoint=900 pending=900
+add-entries 0 900 -> 200

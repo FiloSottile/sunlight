@@ -1,0 +1,19 @@
+# Clients discover mirror state with an empty [0, 0) add-entries request.
+log testlog
+log stranger unknown
+
+add-entries 0 0 log=stranger -> 404
+
+# Before any add-checkpoint, add-entries returns 422.
+add-entries 0 0 -> 422
+
+grow 600
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=600 next=0
+state mirror=none published=none
+
+# Uploads starting ahead of nextEntry return 409.
+add-entries 256 600 -> 409 pending=600 next=0
+
+add-entries 0 600 -> 200
+add-entries 0 0 -> 409 pending=600 next=600

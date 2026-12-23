@@ -1,0 +1,10 @@
+# If a concurrent upload moves nextEntry past a ticket's checkpoint
+# mid-request, the resulting 202 points at the current pending checkpoint.
+grow 600
+add-checkpoint -> 200
+add-entries 0 600 packages=2 -> 202 pending=600 next=512 ticket=t600
+grow 600
+add-checkpoint -> 200
+at package 512: add-entries 512 1200 packages=2 -> 202 pending=1200 next=1024
+add-entries 256 600 ticket=t600 cut=proof -> 202 pending=1200 next=1024 ticket=t1200
+add-entries 1024 1200 ticket=t1200 -> 200

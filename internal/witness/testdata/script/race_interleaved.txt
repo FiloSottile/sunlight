@@ -1,0 +1,5 @@
+# Interleaved overlapping uploads advance nextEntry cleanly.
+grow 600
+add-checkpoint -> 200
+at package 256: add-entries 0 600 packages=2 -> 202 pending=600 next=512
+add-entries 0 600 -> 200

@@ -1,0 +1,11 @@
+# If uploading the published mirror checkpoint fails after commit, a
+# retry publishes it.
+grow 600
+add-checkpoint -> 200
+fail upload mirror-checkpoint
+add-entries 0 600 -> 500
+state mirror=600 published=none
+
+# Retrying at the mirror size re-signs and publishes it.
+add-entries 600 600 -> 200
+state mirror=600 published=600

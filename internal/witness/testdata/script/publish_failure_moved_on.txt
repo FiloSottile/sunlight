@@ -1,0 +1,14 @@
+# If publishing a committed mirror checkpoint fails and the log moves on,
+# the retained receipt still lets a retry publish it.
+grow 600
+add-checkpoint -> 200
+fail upload mirror-checkpoint
+add-entries 0 600 -> 500
+state mirror=600 published=none
+
+# Advance pending to 1200; retrying [600, 600) still publishes 600.
+grow 600
+add-checkpoint -> 200
+add-entries 600 600 -> 200
+state head=1200 pending=1200 mirror=600 published=600
+converge

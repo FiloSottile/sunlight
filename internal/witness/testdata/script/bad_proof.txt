@@ -1,0 +1,13 @@
+# Packages with corrupted entries or proofs are rejected with 422, while
+# earlier valid packages in the same upload are kept.
+grow 300
+add-checkpoint -> 200
+
+add-entries 0 300 corrupt=entry -> 422
+state next=0
+
+# The first package commits before the second package's proof fails.
+add-entries 0 300 corrupt=proof -> 422
+add-entries 0 0 -> 409 pending=300 next=256
+state mirror=none published=none
+converge

@@ -1,0 +1,14 @@
+# Resuming an upload after a restart when the mirror checkpoint falls
+# mid-tile and the full tile is already in the bucket.
+grow 900
+add-checkpoint -> 200
+add-entries 0 0 -> 409 pending=900 next=0 ticket=t900
+grow 300
+add-checkpoint -> 200
+add-entries 0 1200 packages=4 -> 202 pending=1200 next=1024
+add-entries 900 900 ticket=t900 -> 200
+
+restart
+state pending=900 receipt=0 next=900 mirror=900
+add-checkpoint -> 200
+add-entries 900 1200 -> 200

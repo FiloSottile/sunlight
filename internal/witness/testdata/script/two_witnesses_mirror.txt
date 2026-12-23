@@ -1,0 +1,22 @@
+# Regression test (found by TestScriptExplore -explore-seed=336): if
+# another witness commits a mirror checkpoint past this witness's pending
+# checkpoint, reloading drops the stale pending so nextEntry never
+# exceeds pending.
+grow 300
+add-checkpoint -> 200
+other: add-checkpoint 300 300 -> 200
+grow 300
+other: add-checkpoint 300 600 -> 200
+other: add-entries 0 600 -> 200
+state mirror=600 published=600
+
+# This upload's Replace fails CAS and reloads mirror=600.
+add-entries 0 300 -> 500
+state mirror=600 next=600 pending=600 receipt=0
+add-entries 0 0 -> 409 pending=600 next=600
+add-checkpoint 300 600 -> 500
+add-checkpoint 300 600 -> 409 size=600
+add-checkpoint 600 600 -> 200
+add-entries 600 600 -> 200
+converge
+other: converge
